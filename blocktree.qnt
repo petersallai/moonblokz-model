@@ -13,10 +13,17 @@
 //
 // Twins (FR70): two children of one parent by one creator. The hold keeps a
 // Ready node on the twin it adopted first unless the candidate's segment
-// carries an approved fact block (FR71) proving the node's twin; the round
-// and its type-4 approval evidence are abstracted into one approved fact
-// block at a position of at most `s + H − 1`. Penalties (FR72) and the
-// frozen branch during a round are not modelled.
+// carries an approved fact block (FR71) proving the node's twin. A fact block
+// at `f ≤ s + H − 1` opens a round, above that it is penalty-only (DEC-277
+// (b)); while a round is open only its type-4 approval evidence extends the
+// branch (DEC-277 (a), `FREEZE`), by `f + H`; due replays are abstracted
+// away. Approvals are nondeterministic within the protocol's limits: at most
+// one side per conflict and round index (a twin retry is a sibling fact
+// block with its own index), and none on the side of a late twin — one that
+// arrived when the other side was already at `s + H − 1`, so nobody adopted
+// it (FR71). `TIMELY`: every branch that carries a twin of a known twin
+// makes the fact block its next block (detection is never late). Penalties
+// (FR72) are not modelled.
 module blocktree {
   // FR2's pick at a restart. 0: the highest tip sequence, then the lower hash
   // (before DEC-464). 1: the FR21 order over the whole tree (DEC-464 as
@@ -27,6 +34,20 @@ module blocktree {
   const FR2_RULE: int
   // FR70's hold is applied (false: the calibration instance, no hold).
   const HOLD: bool
+  // DEC-277 (a): a branch with an open round is frozen (false: calibration).
+  const FREEZE: bool
+  // Detection is never late (see above).
+  const TIMELY: bool
+  // Children one creator may sign on one parent (2: one twin pair).
+  const MAX_TWINS: int
+  // At most one twin conflict in a run (no second equivocation).
+  const SINGLE_CONFLICT: bool
+  // An approved fact block for the conflict lifts the hold whichever twin
+  // it proves (false: only one proving the node's twin, as built).
+  const LIFT_BY_KEY: bool
+  // A penalty-only fact block for the conflict lifts the hold for a node
+  // whose own chain carries no approved one (a candidate fix, examined).
+  const PENALTY_LIFT: bool
   const W: int
   const H: int
   // Blocks ever created; bounds the state space.
@@ -40,20 +61,22 @@ module blocktree {
   // `path` holds (id, sequence) of the block and every ancestor; `cum` is the
   // sum of the FR21 per-block values along it, so two heads of one tree
   // compare by `cum` exactly as by their values above the shared base.
-  // `proves` is the id of the twin an approved fact block proves, or -1.
+  // `proves`: the twin a fact block proves, or -1. `approves`: the fact
+  // block a type-4 approval evidence approves, or -1. `round`: a fact
+  // block's round index.
   type Block = {
     id: int, parent: int, seq: int, value: int, size: int, hash: int,
-    creator: int, proves: int, cum: int, path: Set[(int, int)]
+    creator: int, proves: int, approves: int, round: int, cum: int, path: Set[(int, int)]
   }
 
   pure val GENESIS: Block = {
     id: 0, parent: -1, seq: 0, value: 0, size: 1, hash: 0,
-    creator: 0, proves: -1, cum: 0, path: Set((0, 0))
+    creator: 0, proves: -1, approves: -1, round: 0, cum: 0, path: Set((0, 0))
   }
   // Loses every comparison; the start of a fold that picks a best block.
   pure val NONE: Block = {
     id: -1, parent: -1, seq: -1, value: 0, size: 0, hash: MAX_BLOCKS + 1,
-    creator: -1, proves: -1, cum: -1, path: Set()
+    creator: -1, proves: -1, approves: -1, round: 0, cum: -1, path: Set()
   }
 
   // The durable store. A deletion frees only the in-memory slot; the bytes
@@ -85,6 +108,9 @@ module blocktree {
   // Ghost: no Ready head move has replaced a twin of the old chain by its
   // twin without a fact block proving the old one (FR70's hold).
   var noDirectTwinFlip: bool
+  // Ghost: twins that arrived when the other side was already at
+  // `s + H − 1` or above.
+  var lateTwins: Set[int]
 
   // ---- pure helpers ----
 
@@ -154,17 +180,85 @@ module blocktree {
   pure def pathIdAt(b: Block, q: int): int =
     b.path.fold(-1, (r, p) => if (p._2 == q) p._1 else r)
 
+  pure def twinKey(x: Block): (int, int, int) = (x.creator, x.seq, x.parent)
+
+  // DEC-277 (b): a fact block opens a round only at `f ≤ s + H − 1`.
+  pure def roundOpening(known: Set[Block], f: Block): bool =
+    f.proves >= 0 and f.seq <= byId(known, f.proves).seq + H - 1
+
+  pure def approvedOn(known: Set[Block], hd: Block, fid: int): bool =
+    hd.path.exists(q => byId(known, q._1).approves == fid)
+
+  // `hd`'s chain carries an approved fact block proving twin `yid`.
+  pure def approvedProof(known: Set[Block], hd: Block, yid: int): bool =
+    hd.path.exists(q => {
+      val w = byId(known, q._1)
+      w.proves == yid and approvedOn(known, hd, w.id)
+    })
+
+  // The round-opening fact block on `hd`'s chain whose round is open, or -1.
+  pure def openRound(known: Set[Block], hd: Block): int =
+    hd.path.fold(-1, (r, q) => {
+      val f = byId(known, q._1)
+      if (roundOpening(known, f) and not(approvedOn(known, hd, f.id))) f.id else r
+    })
+
+  // `hd`'s chain carries a fact block for the conflict of creator `c` at
+  // sequence `s` (FR71: at most one per (c, s)).
+  pure def hasFactFor(known: Set[Block], hd: Block, c: int, sq: int): bool =
+    hd.path.exists(w => {
+      val f = byId(known, w._1)
+      f.proves >= 0 and byId(known, f.proves).creator == c and byId(known, f.proves).seq == sq
+    })
+
+  // The twins `hd`'s branch may prove next because it owes a fact block:
+  // known twins of its blocks whose conflict has no fact block on the chain.
+  pure def owedProofs(known: Set[Block], hd: Block): Set[int] =
+    hd.path.fold(Set(), (acc, q) => {
+      val y = byId(known, q._1)
+      if (y.id <= 0 or hasFactFor(known, hd, y.creator, y.seq)) acc
+      else acc.union(known.filter(z => z.id != y.id and twinKey(z) == twinKey(y)).map(z => z.id))
+    })
+
+  // A fact block of the other side for the same conflict and round index is
+  // approved: a member supports one side per (c, s, k) (DEC-277 (c)).
+  pure def otherSideApproved(known: Set[Block], f: Block): bool =
+    known.exists(a => a.approves >= 0 and {
+      val g = byId(known, a.approves)
+      g.proves != f.proves and g.round == f.round
+        and twinKey(byId(known, g.proves)) == twinKey(byId(known, f.proves))
+    })
+
+  // `hd`'s chain carries a fact block for `y`'s conflict: approved, or
+  // penalty-only.
+  pure def approvedForKey(known: Set[Block], hd: Block, y: Block): bool =
+    hd.path.exists(q => {
+      val w = byId(known, q._1)
+      w.proves >= 0 and twinKey(byId(known, w.proves)) == twinKey(y) and approvedOn(known, hd, w.id)
+    })
+  pure def penaltyForKey(known: Set[Block], hd: Block, y: Block): bool =
+    hd.path.exists(q => {
+      val w = byId(known, q._1)
+      w.proves >= 0 and twinKey(byId(known, w.proves)) == twinKey(y) and not(roundOpening(known, w))
+    })
+
+  // Moving from a chain holding twin `y` (head `fromHd`) to `toHd` is
+  // allowed by FR70: an approved fact block proving `y`, or under the
+  // switches above one for `y`'s conflict.
+  pure def lifted(known: Set[Block], toHd: Block, fromHd: Block, y: Block): bool =
+    approvedProof(known, toHd, y.id)
+      or (LIFT_BY_KEY and approvedForKey(known, toHd, y))
+      or (PENALTY_LIFT and penaltyForKey(known, toHd, y) and not(approvedForKey(known, fromHd, y)))
+
   // FR70 hold: `h`'s first block off `hd`'s chain is a twin of `hd`'s block
-  // there, and `h`'s segment carries no approved fact block proving it.
+  // there, and the hold is not lifted.
   pure def held(known: Set[Block], h: Block, hd: Block): bool = {
     val q = forkSeq(h, hd) + 1
     val ci = pathIdAt(h, q)
     val ai = pathIdAt(hd, q)
     HOLD and ci >= 0 and ai >= 0 and byId(known, ci).creator == byId(known, ai).creator
-      and not(h.path.exists(p => p._2 >= q and byId(known, p._1).proves == ai))
+      and not(lifted(known, h, hd, byId(known, ai)))
   }
-
-  pure def twinKey(x: Block): (int, int, int) = (x.creator, x.seq, x.parent)
 
   // Record the twin each key of `hd`'s chain adopted first.
   pure def adoptedAfter(ad: Set[(int, int, int, int)], known: Set[Block], hd: Block): Set[(int, int, int, int)] =
@@ -181,8 +275,7 @@ module blocktree {
       val y = byId(known, p._1)
       toHd.path.forall(q => {
         val z = byId(known, q._1)
-        not(twinKey(z) == twinKey(y) and z.id != y.id)
-          or toHd.path.exists(w => byId(known, w._1).proves == y.id)
+        not(twinKey(z) == twinKey(y) and z.id != y.id) or lifted(known, toHd, fromHd, y)
       })
     })
 
@@ -191,7 +284,7 @@ module blocktree {
     ad.forall(e => hd.path.forall(p => {
       val z = byId(known, p._1)
       not(z.creator == e._1 and z.seq == e._2 and z.parent == e._3) or z.id == e._4
-        or hd.path.exists(q => byId(known, q._1).proves == e._4)
+        or approvedProof(known, hd, e._4)
     }))
 
   // ---- actions ----
@@ -209,16 +302,19 @@ module blocktree {
     adopted' = Set((0, 0, -1, 0)),
     adoptedEver' = Set((0, 0, -1, 0)),
     noDirectTwinFlip' = true,
+    lateTwins' = Set(),
   }
 
   // A block arrives on parent `p`. A head extension is judged before its save
   // and saved with its mark; a side block that outranks the head and is
   // admissible and not held switches to it (FR22), its mark programmed
-  // afterwards. `pr` is the twin an approved fact block proves, or -1.
-  action receiveBlock(p: Block, v: int, sz: int, hs: int, cr: int, pr: int): bool = {
+  // afterwards. `pr`: the twin a fact block proves, or -1; `ap`: the fact
+  // block an approval evidence approves, or -1; `rd`: a fact block's round.
+  action receiveBlock(p: Block, v: int, sz: int, hs: int, cr: int, pr: int, ap: int, rd: int): bool = {
     val b = {
       id: nextId, parent: p.id, seq: p.seq + 1, value: v, size: sz, hash: hs,
-      creator: cr, proves: pr, cum: p.cum + v, path: p.path.union(Set((nextId, p.seq + 1)))
+      creator: cr, proves: pr, approves: ap, round: rd, cum: p.cum + v,
+      path: p.path.union(Set((nextId, p.seq + 1)))
     }
     val known = created.union(Set(b))
     val extends = p.id == activeHead.id
@@ -226,13 +322,32 @@ module blocktree {
       and not(held(known, b, activeHead))
     val newHead = if (extends or switches) b else activeHead
     val newStore = reclaimed(store.union(Set(b)), newHead)
-    // FR71 validity: the proof is a twin of the branch's own block at its
-    // sequence, and the fact block lies at most `s + H − 1`.
     val proof = byId(created, pr)
     val own = byId(created, pathIdAt(p, proof.seq))
+    val fact = byId(created, ap)
+    val open = openRound(created, p)
+    val owed = owedProofs(created, p)
+    val late = created.exists(y => y.id > 0 and twinKey(y) == twinKey(b)
+      and created.exists(x => onChain(y, x) and x.seq >= y.seq + H - 1))
     all {
-      pr == -1 or (proof.id >= 0 and own.id >= 0 and own.id != proof.id
-        and twinKey(own) == twinKey(proof) and b.seq <= proof.seq + H - 1),
+      // FR71 fact block: the proof is a twin of the branch's own block there.
+      pr == -1 or (ap == -1 and proof.id >= 0 and own.id >= 0 and own.id != proof.id
+        and twinKey(own) == twinKey(proof) and not(hasFactFor(created, p, proof.creator, proof.seq))),
+      created.filter(x => twinKey(x) == twinKey(b)).size() < MAX_TWINS,
+      not(SINGLE_CONFLICT) or not(created.exists(x => x.id > 0 and twinKey(x) == twinKey(b)))
+        or not(created.exists(x => x.id > 0 and twinKey(x) != twinKey(b)
+          and created.exists(y => y.id != x.id and twinKey(y) == twinKey(x)))),
+      pr >= 0 or rd == 0,
+      // Type-4 approval evidence: for a round-opening fact block on this
+      // chain, by `f + H`, one side per round, never on a late twin's side.
+      ap == -1 or (fact.id >= 0 and onChain(fact, p) and roundOpening(created, fact)
+        and not(approvedOn(created, p, ap)) and b.seq <= fact.seq + H
+        and not(lateTwins.contains(pathIdAt(p, byId(created, fact.proves).seq)))
+        and not(otherSideApproved(created, fact))),
+      // DEC-277 (a): an open round is extended only by its approval.
+      not(FREEZE) or open == -1 or ap == open,
+      // Timely detection: the fact block comes next.
+      not(TIMELY) or open >= 0 or owed == Set() or owed.contains(pr),
       not(pendingMark),
       nextId < MAX_BLOCKS,
       p.in(store),
@@ -252,6 +367,7 @@ module blocktree {
       adopted' = adoptedAfter(adopted, known, newHead),
       adoptedEver' = adoptedAfter(adoptedEver, known, newHead),
       noDirectTwinFlip' = (noDirectTwinFlip and keepsOldTwins(known, activeHead, newHead)),
+      lateTwins' = if (late) lateTwins.union(Set(b.id)) else lateTwins,
     }
   }
 
@@ -270,6 +386,7 @@ module blocktree {
     adopted' = adopted,
     adoptedEver' = adoptedEver,
     noDirectTwinFlip' = noDirectTwinFlip,
+    lateTwins' = lateTwins,
   }
 
   // A free slot is reused: the deleted block's bytes and its mark are gone.
@@ -289,6 +406,7 @@ module blocktree {
       adopted' = adopted,
       adoptedEver' = adoptedEver,
       noDirectTwinFlip' = noDirectTwinFlip,
+      lateTwins' = lateTwins,
     }
   }
 
@@ -318,6 +436,7 @@ module blocktree {
       adoptedEver' = adoptedAfter(adoptedEver, created, resumed),
       // A restart is not a Ready switch; `twinKeptAcrossRestart` observes it.
       noDirectTwinFlip' = noDirectTwinFlip,
+      lateTwins' = lateTwins,
     }
   }
 
@@ -328,7 +447,9 @@ module blocktree {
     nondet hs = HASHES.oneOf()
     nondet cr = CREATORS.oneOf()
     nondet pr = created.map(x => x.id).union(Set(-1)).oneOf()
-    receiveBlock(p, v, sz, hs, cr, pr)
+    nondet ap = p.path.map(q => q._1).union(Set(-1)).oneOf()
+    nondet rd = 0.to(1).oneOf()
+    receiveBlock(p, v, sz, hs, cr, pr, ap, rd)
   }
 
   action step = any { receive, mark, reuse, restart }
@@ -376,6 +497,7 @@ module blocktree {
         and not(activeHead.path.exists(q => {
           val w = byId(created, q._1)
           w.proves >= 0 and twinKey(byId(created, w.proves)) == twinKey(y)
+            and approvedOn(created, activeHead, w.id)
         })))
     }))
   })
@@ -387,6 +509,34 @@ module blocktree {
 
   val safety: bool = localFinality and restartKeepsWeight and twinHold and finalNeverDisputed
 
+  // DEC-277 (a)+(b): of two twins neither of which came late, every branch
+  // through one that carries no approved fact block proving the other has
+  // its head at most `s + H − 1`, so it can switch to an approved side
+  // (`D = s ≥ S_head − H + 1`). Over every block received, as the network's
+  // branches.
+  // FR70/FR71: an approved fact block for the conflict of the node's twin,
+  // on an admissible branch within the bound, lifts the hold — whichever of
+  // the other twins it proves.
+  val approvalLiftsHold: bool =
+    heads(store).forall(h => {
+      val q = forkSeq(h, activeHead) + 1
+      val ai = pathIdAt(activeHead, q)
+      val y = byId(created, ai)
+      not(admissible(h, activeHead) and withinBound(h, activeHead) and ai > 0
+        and h.path.exists(w => {
+          val f = byId(created, w._1)
+          f.proves >= 0 and twinKey(byId(created, f.proves)) == twinKey(y) and approvedOn(created, h, f.id)
+        }))
+      or not(held(created, h, activeHead))
+    })
+
+  val unapprovedBounded: bool =
+    created.forall(y => created.forall(z =>
+      not(y.id > 0 and z.id != y.id and twinKey(z) == twinKey(y)
+        and not(lateTwins.contains(y.id)) and not(lateTwins.contains(z.id)))
+      or created.forall(x => not(onChain(y, x)) or approvedProof(created, x, z.id)
+        or x.seq <= y.seq + H - 1)))
+
   // ---- scenarios ----
 
   // A block by a creator of its own (never a twin).
@@ -394,7 +544,11 @@ module blocktree {
     receiveBy(pid, v, sz, hs, 100 + hs, -1)
 
   action receiveBy(pid: int, v: int, sz: int, hs: int, cr: int, pr: int): bool =
-    receiveBlock(byId(store, pid), v, sz, hs, cr, pr)
+    receiveBlock(byId(store, pid), v, sz, hs, cr, pr, -1, 0)
+
+  // A type-4 approval evidence for fact block `f`.
+  action receiveApproval(pid: int, v: int, hs: int, f: int): bool =
+    receiveBlock(byId(store, pid), v, 1, hs, 100 + hs, -1, f, 0)
 
   // AR-029 (W = 4, H = 2): the node is on the heavier O (g, a1, o2 worth 2);
   // C forks at a1 and is longer (c2..c4) but worth 0.
@@ -445,14 +599,14 @@ module blocktree {
 
 // FR2 before DEC-464: the model must reproduce AR-029.
 module blocktreeHighestTip {
-  import blocktree(FR2_RULE = 0, HOLD = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 0, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 5 and not(restartKeepsWeight))
 }
 
 // DEC-464 as built: the FR21 order over the whole durable tree.
 module blocktreeRanked {
-  import blocktree(FR2_RULE = 1, HOLD = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 1, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -472,7 +626,7 @@ module blocktreeRanked {
 
 // The head-mark rule (the Project Lead's concept, 2026-12-12).
 module blocktreeMarked {
-  import blocktree(FR2_RULE = 3, HOLD = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -482,12 +636,19 @@ module blocktreeMarked {
 
   run twinHoldTest = twinSetup.expect(activeHead.id == 3 and safety)
 
-  // An approved fact block proving #2, on #4 (position 3 = s + H − 1),
-  // lifts the hold; a proof one block later would be refused.
-  run twinLiftTest =
-    twinSetup
-      .then(receiveBy(4, 0, 1, 6, 9, 2))
-      .expect(activeHead.id == 6 and safety)
+  // A round: twins #2 (adopted) and #3 of creator 7 on #1 (s = 2). Each
+  // side makes its fact block at 3 = s + H − 1 (round-opening); #3's side
+  // is approved at 4 and the hold lifts; #2's side stays frozen at 3.
+  run roundTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 2, 7, -1))
+      .then(receiveBy(1, 2, 1, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 4, 9, 3))
+      .then(receiveBy(3, 0, 1, 5, 8, 2))
+      .expect(activeHead.id == 4)
+      .then(receiveApproval(5, 0, 6, 5))
+      .expect(activeHead.id == 6 and safety and unapprovedBounded)
 
   // A restart takes the FR21-best head at the marked top, #5: the twin the
   // node had held is adopted without a fact block, and no `final` is lost.
@@ -512,12 +673,150 @@ module blocktreeMarked {
 
 // Calibration: without FR70's hold the node switches to the later twin.
 module blocktreeMarkedNoHold {
-  import blocktree(FR2_RULE = 3, HOLD = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = false, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run twinNoHoldTest = twinSetup.expect(activeHead.id == 5 and not(twinHold))
 }
 
 // The head-mark rule on a larger window, for the simulator.
 module blocktreeMarkedW6 {
-  import blocktree(FR2_RULE = 3, HOLD = true, W = 6, H = 3, MAX_BLOCKS = 12).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+}
+
+// DEC-277 with timely detection: every unapproved side stays at or below
+// `s + H − 1`.
+module blocktreeTimely {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  run roundTimelyTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 2, 7, -1))
+      .then(receiveBy(1, 2, 1, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 4, 9, 3))
+      .then(receiveBy(3, 0, 1, 5, 8, 2))
+      .then(receiveApproval(5, 0, 6, 5))
+      .expect(activeHead.id == 6 and safety and unapprovedBounded)
+}
+
+// Calibration: without DEC-277 (a) an unapproved side runs past `s + H − 1`.
+module blocktreeTimelyNoFreeze {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = false, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  run noFreezeTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 2, 7, -1))
+      .then(receiveBy(1, 2, 1, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 4, 9, 3))
+      .then(receiveOn(4, 0, 1, 5))
+      .expect(not(unapprovedBounded))
+}
+
+// Late detection on one side: #2's side never learns of #3 and runs to 4
+// with no fact block while #3's side is still at its twin. No approval #3's
+// side gets can reach #2's side (`D = 2 < S_head − H + 1 = 3`).
+module blocktreeLateOneSide {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  run lateOneSideTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 2, 7, -1))
+      .then(receiveBy(1, 2, 1, 3, 7, -1))
+      .then(receiveOn(2, 0, 1, 4))
+      .then(receiveOn(4, 0, 1, 5))
+      .expect(activeHead.id == 5 and not(unapprovedBounded))
+
+  // The other view: the node adopted #2, detected #3 in time and its fact
+  // block #4 (at 3, round-opening) freezes its side. #3's side runs late to
+  // #6 and makes a penalty-only fact block #7 (at 5): it opens no round and
+  // is never approved, so the hold keeps the node on #4 for good; only an
+  // approval of its own round moves it, and that needs the subgroup majority
+  // on its side. Without twins the node would switch to #6's branch.
+  run lateOtherViewTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 2, 7, -1))
+      .then(receiveBy(1, 0, 2, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 4, 9, 3))
+      .then(receiveOn(3, 1, 1, 5))
+      .then(receiveOn(5, 0, 1, 6))
+      .then(receiveBy(6, 0, 1, 7, 8, 2))
+      .expect(activeHead.id == 4 and heads(store).exists(h => h.id == 7 and held(created, h, activeHead)))
+}
+
+// DEC-277 with timely detection on a larger window, for the simulator.
+module blocktreeTimelyW6 {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+}
+
+// Three twins of one conflict: an approval proving one of them does not lift
+// the hold for a node on the third.
+module blocktreeThreeTwins {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  // Creator 7 signs #2, #3 and #4 on #1 (s = 2); the node adopted #2 and
+  // its fact block #5 proves #3. #3's side proves #4 (#6) and is approved
+  // (#7): the majority stands there. The node stays held — the approved fact
+  // block proves #4, not the node's twin — and its own round cannot be
+  // approved, so it is stranded on its frozen side.
+  run threeTwinsTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 4, 7, -1))
+      .then(receiveBy(1, 2, 1, 2, 7, -1))
+      .then(receiveBy(1, 0, 1, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 5, 9, 3))
+      .then(receiveBy(3, 1, 1, 6, 8, 4))
+      .then(receiveApproval(6, 0, 7, 6))
+      .expect(activeHead.id == 5 and not(approvalLiftsHold))
+}
+
+// DEC-277's own setting: one twin pair, detected in time. Every unapproved
+// side stays at or below `s + H − 1`.
+module blocktreeTimelySingle {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+}
+
+module blocktreeTimelySingleW6 {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+}
+
+// Three twins with the hold lifted by the conflict: the node on the third
+// twin follows the approved side.
+module blocktreeThreeTwinsKey {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  run threeTwinsKeyTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 4, 7, -1))
+      .then(receiveBy(1, 2, 1, 2, 7, -1))
+      .then(receiveBy(1, 0, 1, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 5, 9, 3))
+      .then(receiveBy(3, 1, 1, 6, 8, 4))
+      .then(receiveApproval(6, 0, 7, 6))
+      .expect(activeHead.id == 7 and approvalLiftsHold and safety)
+}
+
+// The candidate fix for one-sided late detection: a penalty-only fact block
+// lifts the hold for a node whose side has no approval.
+module blocktreeLatePenaltyLift {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  // The stranded node of `lateOtherViewTest` now leaves for the late side —
+  // but its own round was still open: if it is approved later (the subgroup
+  // majority on its side), the node, at 5 > s + H − 1 = 3, can no longer
+  // switch back. The fix pulls nodes off a side that may still win.
+  run penaltyLiftDefectsTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 2, 7, -1))
+      .then(receiveBy(1, 0, 2, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 4, 9, 3))
+      .then(receiveOn(3, 1, 1, 5))
+      .then(receiveOn(5, 0, 1, 6))
+      .then(receiveBy(6, 0, 1, 7, 8, 2))
+      .expect(activeHead.id == 7 and activeHead.seq > 3 and openRound(created, byId(created, 4)) == 4)
 }
