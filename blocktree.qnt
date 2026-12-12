@@ -59,6 +59,15 @@ module blocktree {
   // fact blocks nor its approval, up to `f + H − 1` (as built; false: Story
   // 8.6 D8 (a) — only due replays, abstracted away here, and the approval).
   const RUN_PADDING: bool
+  // Falls back to Collecting: a failed switch restore (DEC-205) and a
+  // restart whose FR3 pass over the marked candidate fails; the marks are
+  // then rewritten slot by slot (DEC-469), with a crash possible between.
+  const FALLBACKS: bool
+  // DEC-469 also clears the marks on a failed switch restore (false: the
+  // re-entry keeps them and applies the head-mark rule to the retained tree).
+  const CLEAR_ON_RESTORE_FAIL: bool
+  // A programmed mark can be lost (a flipped bit reads as unmarked).
+  const DECAY: bool
   const W: int
   const H: int
   // Blocks ever created; bounds the state space.
@@ -122,6 +131,8 @@ module blocktree {
   // Ghost: twins that arrived when the other side was already at
   // `s + H − 1` or above.
   var lateTwins: Set[int]
+  // The node fell back to Collecting and is rewriting its marks away.
+  var clearing: bool
 
   // ---- pure helpers ----
 
@@ -299,6 +310,19 @@ module blocktree {
         or approvedProof(known, hd, e._4)
     }))
 
+  // FR59 / Ready entry over `tree0` with marks `m`: FR2 (the head-mark rule
+  // when the marked top is matured), the reclaim around the pick, the
+  // comparison of the admissible, not held heads. Returns the resumed head
+  // and the tree around it.
+  pure def enterReady(tree0: Set[Block], m: Set[int], known: Set[Block]): (Block, Set[Block]) = {
+    val top = markedTop(tree0, m)
+    val tree = restartTree(tree0, m, top)
+    val pick = restartPick(tree, top)
+    val entered = reclaimed(tree, pick)
+    val resumed = fr21Best(heads(entered).filter(h => admissible(h, pick) and not(held(known, h, pick))))
+    (resumed, reclaimed(entered, resumed))
+  }
+
   // ---- actions ----
 
   action init = all {
@@ -315,6 +339,7 @@ module blocktree {
     adoptedEver' = Set((0, 0, -1, 0)),
     noDirectTwinFlip' = true,
     lateTwins' = Set(),
+    clearing' = false,
   }
 
   // A block arrives on parent `p`. A head extension is judged before its save
@@ -342,6 +367,7 @@ module blocktree {
     val late = created.exists(y => y.id > 0 and twinKey(y) == twinKey(b)
       and created.exists(x => onChain(y, x) and x.seq >= y.seq + H - 1))
     all {
+      not(clearing),
       // FR71 fact block: the proof is a twin of the branch's own block there.
       pr == -1 or (ap == -1 and proof.id >= 0 and own.id >= 0 and own.id != proof.id
         and twinKey(own) == twinKey(proof) and not(hasFactFor(created, p, proof.creator, proof.seq))
@@ -384,6 +410,7 @@ module blocktree {
       adoptedEver' = adoptedAfter(adoptedEver, known, newHead),
       noDirectTwinFlip' = (noDirectTwinFlip and keepsOldTwins(known, activeHead, newHead)),
       lateTwins' = if (late) lateTwins.union(Set(b.id)) else lateTwins,
+      clearing' = clearing,
     }
   }
 
@@ -403,6 +430,7 @@ module blocktree {
     adoptedEver' = adoptedEver,
     noDirectTwinFlip' = noDirectTwinFlip,
     lateTwins' = lateTwins,
+    clearing' = clearing,
   }
 
   // A free slot is reused: the deleted block's bytes and its mark are gone.
@@ -423,6 +451,7 @@ module blocktree {
       adoptedEver' = adoptedEver,
       noDirectTwinFlip' = noDirectTwinFlip,
       lateTwins' = lateTwins,
+      clearing' = clearing,
     }
   }
 
@@ -430,12 +459,9 @@ module blocktree {
   // picks a candidate, the Ready entry reclaims around it, compares the
   // remaining admissible heads and marks the resumed head.
   action restart = {
-    val top = markedTop(disk, marked)
-    val tree = restartTree(disk, marked, top)
-    val pick = restartPick(tree, top)
-    val entered = reclaimed(tree, pick)
-    val resumed = fr21Best(heads(entered).filter(h => admissible(h, pick) and not(held(created, h, pick))))
-    val resumedStore = reclaimed(entered, resumed)
+    val e = enterReady(disk, marked, created)
+    val resumed = e._1
+    val resumedStore = e._2
     all {
       resumed.id >= 0,
       disk' = disk,
@@ -445,7 +471,8 @@ module blocktree {
       pendingMark' = false,
       nextId' = nextId,
       finals' = finals.union(finalsOf(resumedStore, resumed)),
-      restartKeptWeight' = resumed.cum >= activeHead.cum,
+      // After a failed FR3 pass the old head is gone (FR5): nothing to keep.
+      restartKeptWeight' = (clearing or resumed.cum >= activeHead.cum),
       created' = created,
       // A restart starts a new Ready session.
       adopted' = adoptedAfter(Set(), created, resumed),
@@ -453,7 +480,152 @@ module blocktree {
       // A restart is not a Ready switch; `twinKeptAcrossRestart` observes it.
       noDirectTwinFlip' = noDirectTwinFlip,
       lateTwins' = lateTwins,
+      // No durable phase marker: a restart mid-rewrite does not know it.
+      clearing' = false,
     }
+  }
+
+  // A restart whose FR3 pass over the head-mark rule's candidate fails (a
+  // block of it is unreadable): the failing block is deleted durably (FR5),
+  // the node falls back to Collecting and rewrites its marks (DEC-469). Its
+  // own chain failed, so its earlier `final` confirmations carry no
+  // guarantee (security model §2).
+  action restartFail = {
+    val top = markedTop(disk, marked)
+    val tree = restartTree(disk, marked, top)
+    val pick = restartPick(tree, top)
+    all {
+      FALLBACKS,
+      FR2_RULE == 3,
+      top + 1 >= W,
+      pick.id > 0,
+      disk' = disk.exclude(Set(pick)),
+      store' = disk.exclude(Set(pick)),
+      activeHead' = activeHead,
+      marked' = marked.exclude(Set(pick.id)),
+      pendingMark' = false,
+      nextId' = nextId,
+      finals' = Set(),
+      restartKeptWeight' = true,
+      created' = created,
+      adopted' = adopted,
+      adoptedEver' = adoptedEver,
+      noDirectTwinFlip' = noDirectTwinFlip,
+      lateTwins' = lateTwins,
+      clearing' = true,
+    }
+  }
+
+  // DEC-205: a switch's restore fails; the node falls back to Collecting on
+  // its retained tree. DEC-469 rewrites the marks first; without it, the
+  // re-entry applies the head-mark rule to the retained tree at once.
+  action restoreFail = {
+    val e = enterReady(store, marked, created)
+    all {
+      FALLBACKS,
+      not(clearing),
+      not(pendingMark),
+      if (CLEAR_ON_RESTORE_FAIL) all {
+        store' = store,
+        activeHead' = activeHead,
+        marked' = marked,
+        finals' = finals,
+        clearing' = true,
+      } else all {
+        e._1.id >= 0,
+        store' = e._2,
+        activeHead' = e._1,
+        marked' = marked.union(Set(e._1.id)),
+        finals' = finals.union(finalsOf(e._2, e._1)),
+        clearing' = false,
+      },
+      disk' = disk,
+      pendingMark' = false,
+      nextId' = nextId,
+      restartKeptWeight' = restartKeptWeight,
+      created' = created,
+      adopted' = adopted,
+      adoptedEver' = adoptedEver,
+      noDirectTwinFlip' = noDirectTwinFlip,
+      lateTwins' = lateTwins,
+    }
+  }
+
+  // DEC-469: one marked slot is rewritten without its mark.
+  action clearMarkOf(x: int): bool = all {
+    clearing,
+    x.in(marked),
+    marked' = marked.exclude(Set(x)),
+    disk' = disk,
+    store' = store,
+    activeHead' = activeHead,
+    pendingMark' = pendingMark,
+    nextId' = nextId,
+    finals' = finals,
+    restartKeptWeight' = restartKeptWeight,
+    created' = created,
+    adopted' = adopted,
+    adoptedEver' = adoptedEver,
+    noDirectTwinFlip' = noDirectTwinFlip,
+    lateTwins' = lateTwins,
+    clearing' = clearing,
+  }
+
+  action clearMark = {
+    nondet x = marked.union(Set(-99)).oneOf()
+    all { FALLBACKS, x != -99, clearMarkOf(x) }
+  }
+
+  // With every mark gone, Collecting re-acquires: FR2 without marks is
+  // DEC-464's FR21 order over the retained tree; the Ready entry marks the
+  // resumed head.
+  action reacquire = {
+    val e = enterReady(store, Set(), created)
+    all {
+      FALLBACKS,
+      clearing,
+      markedTop(disk, marked) == -1,
+      e._1.id >= 0,
+      disk' = disk,
+      store' = e._2,
+      activeHead' = e._1,
+      marked' = marked.union(Set(e._1.id)),
+      pendingMark' = false,
+      nextId' = nextId,
+      finals' = finals.union(finalsOf(e._2, e._1)),
+      restartKeptWeight' = restartKeptWeight,
+      created' = created,
+      adopted' = adoptedAfter(Set(), created, e._1),
+      adoptedEver' = adoptedAfter(adoptedEver, created, e._1),
+      noDirectTwinFlip' = noDirectTwinFlip,
+      lateTwins' = lateTwins,
+      clearing' = false,
+    }
+  }
+
+  // A programmed mark is lost: the fail-safe encoding reads a flipped bit as
+  // unmarked.
+  action decayOf(x: int): bool = all {
+    x.in(marked),
+    marked' = marked.exclude(Set(x)),
+    disk' = disk,
+    store' = store,
+    activeHead' = activeHead,
+    pendingMark' = pendingMark,
+    nextId' = nextId,
+    finals' = finals,
+    restartKeptWeight' = restartKeptWeight,
+    created' = created,
+    adopted' = adopted,
+    adoptedEver' = adoptedEver,
+    noDirectTwinFlip' = noDirectTwinFlip,
+    lateTwins' = lateTwins,
+    clearing' = clearing,
+  }
+
+  action decay = {
+    nondet x = marked.union(Set(-99)).oneOf()
+    all { DECAY, x != -99, decayOf(x) }
   }
 
   action receive = {
@@ -468,7 +640,7 @@ module blocktree {
     receiveBlock(p, v, sz, hs, cr, pr, ap, rd)
   }
 
-  action step = any { receive, mark, reuse, restart }
+  action step = any { receive, mark, reuse, restart, restartFail, restoreFail, clearMark, reacquire, decay }
 
   // ---- properties (security model §2–§3) ----
 
@@ -521,7 +693,7 @@ module blocktree {
   // Once matured, the marked top is the active head's sequence (S_head never
   // falls), unless a switch's mark is still pending.
   val markedTopIsHead: bool =
-    not(matured(activeHead)) or pendingMark or markedTop(disk, marked) == activeHead.seq
+    not(matured(activeHead)) or pendingMark or clearing or markedTop(disk, marked) == activeHead.seq
 
   val safety: bool = localFinality and restartKeepsWeight and twinHold and finalNeverDisputed
 
@@ -649,14 +821,14 @@ module blocktree {
 
 // FR2 before DEC-464: the model must reproduce AR-029.
 module blocktreeHighestTip {
-  import blocktree(FR2_RULE = 0, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 0, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 5 and not(restartKeepsWeight))
 }
 
 // DEC-464 as built: the FR21 order over the whole durable tree.
 module blocktreeRanked {
-  import blocktree(FR2_RULE = 1, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 1, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -676,7 +848,7 @@ module blocktreeRanked {
 
 // The head-mark rule (the Project Lead's concept, 2026-12-12).
 module blocktreeMarked {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -723,20 +895,20 @@ module blocktreeMarked {
 
 // Calibration: without FR70's hold the node switches to the later twin.
 module blocktreeMarkedNoHold {
-  import blocktree(FR2_RULE = 3, HOLD = false, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = false, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run twinNoHoldTest = twinSetup.expect(activeHead.id == 5 and not(twinHold))
 }
 
 // The head-mark rule on a larger window, for the simulator.
 module blocktreeMarkedW6 {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 6, H = 3, MAX_BLOCKS = 12).*
 }
 
 // DEC-277 with timely detection: every unapproved side stays at or below
 // `s + H − 1`.
 module blocktreeTimely {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run roundTimelyTest =
     init
@@ -751,7 +923,7 @@ module blocktreeTimely {
 
 // Calibration: without DEC-277 (a) an unapproved side runs past `s + H − 1`.
 module blocktreeTimelyNoFreeze {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = false, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = false, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run noFreezeTest =
     init
@@ -767,7 +939,7 @@ module blocktreeTimelyNoFreeze {
 // with no fact block while #3's side is still at its twin. No approval #3's
 // side gets can reach #2's side (`D = 2 < S_head − H + 1 = 3`).
 module blocktreeLateOneSide {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run lateOneSideTest =
     init
@@ -798,13 +970,13 @@ module blocktreeLateOneSide {
 
 // DEC-277 with timely detection on a larger window, for the simulator.
 module blocktreeTimelyW6 {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 6, H = 3, MAX_BLOCKS = 12).*
 }
 
 // Three twins of one conflict: an approval proving one of them does not lift
 // the hold for a node on the third.
 module blocktreeThreeTwins {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   // Creator 7 signs #2, #3 and #4 on #1 (s = 2); the node adopted #2 and
   // its fact block #5 proves #3. #3's side proves #4 (#6) and is approved
@@ -826,17 +998,17 @@ module blocktreeThreeTwins {
 // DEC-277's own setting: one twin pair, detected in time. Every unapproved
 // side stays at or below `s + H − 1`.
 module blocktreeTimelySingle {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 }
 
 module blocktreeTimelySingleW6 {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 6, H = 3, MAX_BLOCKS = 12).*
 }
 
 // Three twins with the hold lifted by the conflict: the node on the third
 // twin follows the approved side.
 module blocktreeThreeTwinsKey {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run threeTwinsKeyTest =
     init
@@ -853,7 +1025,7 @@ module blocktreeThreeTwinsKey {
 // The candidate fix for one-sided late detection: a penalty-only fact block
 // lifts the hold for a node whose side has no approval.
 module blocktreeLatePenaltyLift {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = true, PROOF_TYPED = false, RUN_PADDING = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = true, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   // The stranded node of `lateOtherViewTest` now leaves for the late side —
   // but its own round was still open: if it is approved later (the subgroup
@@ -874,7 +1046,7 @@ module blocktreeLatePenaltyLift {
 // Story 8.6 as built: a fact block never proves a fact block (6.13 P9) and
 // the opener may pad its run (`run_rules`).
 module blocktreeTwinsAsBuilt {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = true, RUN_PADDING = true, W = 6, H = 3, MAX_BLOCKS = 14).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = true, RUN_PADDING = true, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 6, H = 3, MAX_BLOCKS = 14).*
 
   // F16: no fact block can prove #6, so the hold between #6 and #7 never
   // lifts; #9's side owes only the penalty-only proof of #5.
@@ -900,7 +1072,7 @@ module blocktreeTwinsAsBuilt {
 // Story 8.6 D7 (a) and D8 (a): any twin is provable, and an open run takes
 // only its approval (due replays abstracted away).
 module blocktreeTwinsFixed {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, W = 6, H = 3, MAX_BLOCKS = 14).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 6, H = 3, MAX_BLOCKS = 14).*
 
   // D7: #9's side proves the node's #6 at 6 = 4 + H − 1 (round-opening), the
   // round is approved at 7 and the hold lifts: the node follows the heavier
@@ -918,4 +1090,50 @@ module blocktreeTwinsFixed {
     runPaddingSetup
       .then(receiveBy(4, 0, 1, 5, 9, -1))
       .fail()
+}
+
+// The 9.7 restart cases, without twins. DEC-469 as decided: a fall-back
+// rewrites the marks slot by slot, then re-acquires by DEC-464.
+module blocktreeFallback {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 1, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  // A failed switch restore on the matured chain of `shorterHeavierSetup`
+  // (head #3, #0 and #1 final, the heavier but shorter #4 retained): the
+  // marks are rewritten away, DEC-464 re-acquires on #4, and a branch from
+  // genesis then rewinds the final #1.
+  run restoreFailTest =
+    shorterHeavierSetup
+      .then(restoreFail)
+      .then(clearMarkOf(0))
+      .then(clearMarkOf(1))
+      .then(clearMarkOf(2))
+      .then(clearMarkOf(3))
+      .then(reacquire)
+      .expect(activeHead.id == 4)
+      .then(receiveOn(0, 2, 2, 8))
+      .expect(not(localFinality))
+}
+
+// The alternative: a failed switch restore keeps the marks; only a failed
+// FR3 pass over the marked candidate rewrites them.
+module blocktreeFallbackKeep {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 1, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  run restoreKeepTest = shorterHeavierSetup.then(restoreFail).expect(activeHead.id == 3 and safety)
+}
+
+// A lost mark: losing the head's mark lowers the marked top below S_head.
+module blocktreeDecay {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 1, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, PROOF_TYPED = false, RUN_PADDING = false, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  // The head #3's mark is lost; the marked top is 2, not matured, so the
+  // restart falls back to DEC-464, resumes on #4, and the final #1 is
+  // rewound by a branch from genesis.
+  run decayTest =
+    shorterHeavierSetup
+      .then(decayOf(3))
+      .then(restart)
+      .expect(activeHead.id == 4)
+      .then(receiveOn(0, 2, 2, 8))
+      .expect(not(localFinality))
 }
