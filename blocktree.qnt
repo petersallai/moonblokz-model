@@ -1,25 +1,23 @@
 // -*- mode: Bluespec; -*-
 
 // One node's block tree (MoonBlokz security model §4, DEC-466): Ready-phase
-// intake with the FR22 switch, the FR58 bound and its reclaim, a crash at any
-// point (also between a head move and its reclaim), and the FR59 restart with
-// the FR2 candidate pick and the Ready-entry comparison.
+// intake with the FR22 switch and FR21 admissibility, the FR58 bound and its
+// reclaim, lazy deletion in the durable store, a crash at any point, and the
+// FR59 restart with the FR2 candidate pick and the Ready-entry comparison.
 //
 // Abstractions: every block is valid (no Tier 3 failure); a block's FR21 value
 // is a small number; `hash` stands for the block hash (lower wins a tie); no
 // block leaves the window (the run is short), but FR21 admissibility follows
-// the window: before maturity every head is admissible, after it only a head
-// whose tip is at least `S_head` (DEC-154). Twins and other nodes are not
-// modelled yet.
+// it: before maturity every head is admissible, after it only a head whose tip
+// is at least `S_head` (DEC-154). Twins and other nodes are not modelled yet.
 module blocktree {
-  // FR2's pick inside one tree. 0: the highest tip sequence, then the
-  // lower hash (before DEC-464). 1: the FR21 order — value, tip size, hash
-  // (DEC-464 as built). 2: value, then the highest tip sequence, then the
-  // lower hash (candidate fix).
+  // FR2's pick at a restart. 0: the highest tip sequence, then the lower hash
+  // (before DEC-464). 1: the FR21 order over the whole tree (DEC-464 as
+  // built). 3: the head-mark rule — once the chain had matured, the marked
+  // blocks give the old S_head (M); every branch forking below the block at
+  // M − H is dropped, and the FR21-best head with a tip of at least M wins;
+  // before maturity, rule 1.
   const FR2_RULE: int
-  // true: a crash may fall between a head move and its reclaim (the reclaim's
-  // deletions not yet durable). false: the reclaim is atomic with the move.
-  const CRASH_BEFORE_RECLAIM: bool
   const W: int
   const H: int
   // Blocks ever created; bounds the state space.
@@ -47,16 +45,22 @@ module blocktree {
     cum: -1, path: Set()
   }
 
-  // The durable store: every retained block.
+  // The durable store. A deletion frees only the in-memory slot; the bytes
+  // stay until the slot is reused, and a restart re-admits them.
+  var disk: Set[Block]
+  // The in-memory block tree.
   var store: Set[Block]
   var activeHead: Block
-  // A head move whose FR58 reclaim has not run yet (the crash window).
-  var pendingReclaim: bool
+  // Durable head marks: ids of blocks that were the active head. A slot's
+  // mark is programmed with its block or later, never cleared in place.
+  var marked: Set[int]
+  // The head moved onto an already stored block and its mark is not
+  // programmed yet: the call has not returned, so nothing is reported.
+  var pendingMark: bool
   var nextId: int
-  // Ghost: every block id ever reported `final` (FR40: at least H deep).
+  // Ghost: every block id ever reported `final` (FR40: at least H deep, and
+  // only once the chain has matured).
   var finals: Set[int]
-  // Ghost: the subset reported while the chain was matured (S_head + 1 ≥ W).
-  var maturedFinals: Set[int]
   // Ghost: the last restart resumed on a head at least as heavy as the one
   // it left.
   var restartKeptWeight: bool
@@ -84,106 +88,136 @@ module blocktree {
   // FR58: a branch is kept while its divergence point D ≥ S_head − H + 1.
   pure def withinBound(b: Block, hd: Block): bool = forkSeq(b, hd) >= hd.seq - H
 
-  // The reclaim deletes side branches only; the active chain stays (the
-  // chain is shorter than `W`, so nothing leaves the window).
+  // The reclaim deletes side branches only; the active chain stays.
   pure def reclaimed(s: Set[Block], hd: Block): Set[Block] =
     s.filter(b => onChain(b, hd) or withinBound(b, hd))
 
-  // FR21 admissibility (DEC-154): before maturity (`S_head + 1 < W`) the whole
-  // genesis-anchored tree; after it, a tip at least `S_tail + W − 1 = S_head`.
-  pure def admissible(h: Block, hd: Block): bool = hd.seq + 1 < W or h.seq >= hd.seq
+  pure def matured(hd: Block): bool = hd.seq + 1 >= W
+
+  // FR21 admissibility (DEC-154): before maturity the whole genesis-anchored
+  // tree; after it, a tip at least `S_tail + W − 1 = S_head`.
+  pure def admissible(h: Block, hd: Block): bool = not(matured(hd)) or h.seq >= hd.seq
 
   pure def fr21Best(s: Set[Block]): Block =
     s.fold(NONE, (best, b) => if (outranks(b, best)) b else best)
 
-  // Value first, then the highest tip sequence, then the lower hash.
-  pure def heavierThenHigher(a: Block, b: Block): bool =
-    a.cum > b.cum or (a.cum == b.cum and higherTip(a, b))
-
-  pure def fr2Pick(s: Set[Block]): Block =
-    if (FR2_RULE == 1) fr21Best(heads(s))
-    else if (FR2_RULE == 2) heads(s).fold(NONE, (best, b) => if (heavierThenHigher(b, best)) b else best)
-    else heads(s).fold(NONE, (best, b) => if (higherTip(b, best)) b else best)
-
+  // FR40 `final`: on the active chain, at least H deep, chain matured.
   pure def finalsOf(s: Set[Block], hd: Block): Set[int] =
-    s.filter(b => onChain(b, hd) and b.seq <= hd.seq - H).map(b => b.id)
+    if (matured(hd)) s.filter(b => onChain(b, hd) and b.seq <= hd.seq - H).map(b => b.id)
+    else Set()
 
-  pure def maturedFinalsOf(s: Set[Block], hd: Block): Set[int] =
-    if (hd.seq + 1 >= W) finalsOf(s, hd) else Set()
+  // The highest marked sequence in `d`, or -1.
+  pure def markedTop(d: Set[Block], m: Set[int]): int =
+    d.filter(b => b.id.in(m)).fold(-1, (top, b) => if (b.seq > top) b.seq else top)
+
+  // The tree a restart works on under rule 3: with the chain matured at the
+  // marked top `top`, every block on or above the block at `top − H` that the
+  // marked blocks at `top` share; otherwise the whole durable store.
+  pure def restartTree(d: Set[Block], m: Set[int], top: int): Set[Block] =
+    if (FR2_RULE == 3 and top + 1 >= W) {
+      val root = d.filter(b => b.id.in(m) and b.seq == top)
+        .fold((-1, -1), (r, b) => b.path.filter(p => p._2 == top - H).fold(r, (q, p) => p))
+      val rootBlock = d.filter(b => b.id == root._1)
+      d.filter(b => root.in(b.path) or rootBlock.exists(rb => (b.id, b.seq).in(rb.path)))
+    } else d
+
+  pure def restartPick(t: Set[Block], top: int): Block =
+    if (FR2_RULE == 3 and top + 1 >= W) fr21Best(heads(t).filter(h => h.seq >= top))
+    else if (FR2_RULE == 0) heads(t).fold(NONE, (best, b) => if (higherTip(b, best)) b else best)
+    else fr21Best(heads(t))
 
   // ---- actions ----
 
   action init = all {
+    disk' = Set(GENESIS),
     store' = Set(GENESIS),
     activeHead' = GENESIS,
-    pendingReclaim' = false,
+    marked' = Set(0),
+    pendingMark' = false,
     nextId' = 1,
     finals' = Set(),
-    maturedFinals' = Set(),
     restartKeptWeight' = true,
   }
 
-  // A block arrives on parent `p`. A head extension moves the head; a side
-  // block switches the head when it outranks it (FR22, inside the bound by the
-  // intake check). The reclaim of a head move is a separate step.
+  // A block arrives on parent `p`. A head extension is judged before its save
+  // and saved with its mark; a side block that outranks the head and is
+  // admissible switches to it (FR22), its mark programmed afterwards.
   action receiveBlock(p: Block, v: int, sz: int, hs: int): bool = {
     val b = {
       id: nextId, parent: p.id, seq: p.seq + 1, value: v, size: sz, hash: hs,
       cum: p.cum + v, path: p.path.union(Set((nextId, p.seq + 1)))
     }
-    val newHead =
-      if (p.id == activeHead.id or (outranks(b, activeHead) and admissible(b, activeHead))) b
-      else activeHead
+    val extends = p.id == activeHead.id
+    val switches = not(extends) and outranks(b, activeHead) and admissible(b, activeHead)
+    val newHead = if (extends or switches) b else activeHead
+    val newStore = reclaimed(store.union(Set(b)), newHead)
     all {
-      not(pendingReclaim),
+      not(pendingMark),
       nextId < MAX_BLOCKS,
       p.in(store),
-      store.forall(x => x.hash != hs),
+      disk.forall(x => x.hash != hs),
       // FR58 / FR60 intake: not W or more ahead, attached inside the bound.
       b.seq < activeHead.seq + W,
       withinBound(b, activeHead),
-      store' = store.union(Set(b)),
+      disk' = disk.union(Set(b)),
+      store' = newStore,
       activeHead' = newHead,
-      pendingReclaim' = newHead.id != activeHead.id,
+      marked' = if (extends) marked.union(Set(b.id)) else marked,
+      pendingMark' = switches,
       nextId' = nextId + 1,
-      finals' = finals.union(finalsOf(store.union(Set(b)), newHead)),
-      maturedFinals' = maturedFinals.union(maturedFinalsOf(store.union(Set(b)), newHead)),
+      finals' = if (switches) finals else finals.union(finalsOf(newStore, newHead)),
       restartKeptWeight' = restartKeptWeight,
     }
   }
 
-  action reclaim = all {
-    pendingReclaim,
-    store' = reclaimed(store, activeHead),
-    pendingReclaim' = false,
+  // The head mark of a switch target is programmed; the call returns.
+  action mark = all {
+    pendingMark,
+    marked' = marked.union(Set(activeHead.id)),
+    pendingMark' = false,
+    finals' = finals.union(finalsOf(store, activeHead)),
+    disk' = disk,
+    store' = store,
     activeHead' = activeHead,
     nextId' = nextId,
-    finals' = finals,
-    maturedFinals' = maturedFinals,
     restartKeptWeight' = restartKeptWeight,
   }
 
-  // A crash at any point, then FR59: rebuild from the store, FR2 picks a
-  // candidate, the Ready entry reclaims around it and compares the remaining
-  // heads (connect_side_branches + compare_and_switch).
-  action restart = {
-    val pick = fr2Pick(store)
+  // A free slot is reused: the deleted block's bytes and its mark are gone.
+  action reuse = {
+    nondet x = disk.oneOf()
     all {
-      CRASH_BEFORE_RECLAIM or not(pendingReclaim),
-      restartFrom(pick),
+      not(x.in(store)),
+      disk' = disk.exclude(Set(x)),
+      marked' = marked.exclude(Set(x.id)),
+      store' = store,
+      activeHead' = activeHead,
+      pendingMark' = pendingMark,
+      nextId' = nextId,
+      finals' = finals,
+      restartKeptWeight' = restartKeptWeight,
     }
   }
 
-  action restartFrom(pick: Block): bool = {
-    val entered = reclaimed(store, pick)
+  // A crash at any point, then FR59: rebuild from the durable store, FR2
+  // picks a candidate, the Ready entry reclaims around it, compares the
+  // remaining admissible heads and marks the resumed head.
+  action restart = {
+    val top = markedTop(disk, marked)
+    val tree = restartTree(disk, marked, top)
+    val pick = restartPick(tree, top)
+    val entered = reclaimed(tree, pick)
     val resumed = fr21Best(heads(entered).filter(h => admissible(h, pick)))
+    val resumedStore = reclaimed(entered, resumed)
     all {
-      store' = reclaimed(entered, resumed),
+      resumed.id >= 0,
+      disk' = disk,
+      store' = resumedStore,
       activeHead' = resumed,
-      pendingReclaim' = false,
+      marked' = marked.union(Set(resumed.id)),
+      pendingMark' = false,
       nextId' = nextId,
-      finals' = finals.union(finalsOf(entered, resumed)),
-      maturedFinals' = maturedFinals.union(maturedFinalsOf(entered, resumed)),
+      finals' = finals.union(finalsOf(resumedStore, resumed)),
       restartKeptWeight' = resumed.cum >= activeHead.cum,
     }
   }
@@ -196,27 +230,28 @@ module blocktree {
     receiveBlock(p, v, sz, hs)
   }
 
-  action step = any { receive, reclaim, restart }
+  action step = any { receive, mark, reuse, restart }
 
   // ---- properties (security model §2–§3) ----
 
   // Local finality: a block once reported `final` stays on the active chain.
   val localFinality: bool = finals.forall(f => activeHead.path.exists(p => p._1 == f))
 
-  // The same, for confirmations reported once the chain had matured.
-  val maturedFinality: bool = maturedFinals.forall(f => activeHead.path.exists(p => p._1 == f))
-
   // A restart never resumes on a lighter branch than the one it left (AR-029).
   val restartKeepsWeight: bool = restartKeptWeight
 
-  // No admissible stored head is heavier than the active head (a heavier head
-  // whose tip lies below S_head after maturity is not admissible, DEC-154).
+  // No admissible stored head is heavier than the active head.
   val noHeavierHead: bool =
     heads(store).filter(h => admissible(h, activeHead)).forall(h => h.cum <= activeHead.cum)
 
-  val safety: bool = maturedFinality and localFinality and restartKeepsWeight and noHeavierHead
+  // Once matured, the marked top is the active head's sequence (S_head never
+  // falls), unless a switch's mark is still pending.
+  val markedTopIsHead: bool =
+    not(matured(activeHead)) or pendingMark or markedTop(disk, marked) == activeHead.seq
 
-  // ---- scenario helpers ----
+  val safety: bool = localFinality and restartKeepsWeight and noHeavierHead
+
+  // ---- scenarios ----
 
   action receiveOn(pid: int, v: int, sz: int, hs: int): bool =
     receiveBlock(store.filter(x => x.id == pid).getOnlyElement(), v, sz, hs)
@@ -225,106 +260,77 @@ module blocktree {
   // C forks at a1 and is longer (c2..c4) but worth 0.
   run ar029Setup =
     init
-      .then(receiveOn(0, 0, 1, 1)).then(reclaim)
-      .then(receiveOn(1, 2, 1, 2)).then(reclaim)
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveOn(1, 2, 1, 2))
       .then(receiveOn(1, 0, 1, 3))
       .then(receiveOn(3, 0, 1, 4))
       .then(receiveOn(4, 0, 1, 5))
       .expect(activeHead.id == 2)
 
-  // Finality across a restart (W = 4, H = 2): the chain matures on #3 (seq 3,
-  // worth 0) with #0 and #1 final; #4 forks at #1, worth 1 but its tip is
-  // below S_head, so Ready never adopts it (not admissible). A restart then.
-  run finalitySetup =
+  // A heavier but shorter branch: the chain matures on #3 (seq 3, worth 0)
+  // with #0 and #1 final; #4 forks at #1, worth 1, but its tip is below
+  // S_head, so Ready never adopts it.
+  run shorterHeavierSetup =
     init
-      .then(receiveOn(0, 0, 2, 9)).then(reclaim)
-      .then(receiveOn(1, 0, 1, 3)).then(reclaim)
-      .then(receiveOn(2, 0, 1, 5)).then(reclaim)
+      .then(receiveOn(0, 0, 2, 9))
+      .then(receiveOn(1, 0, 1, 3))
+      .then(receiveOn(2, 0, 1, 5))
       .then(receiveOn(1, 1, 1, 4))
-      .expect(activeHead.id == 3 and maturedFinals == Set(0, 1))
-      .then(restart)
+      .expect(activeHead.id == 3 and finals == Set(0, 1))
+
+  // A resurrected branch: #4 (worth 3) forks at #1 below a matured head and
+  // is never adopted; the head moves on to #6, the reclaim frees #4's slot
+  // (its bytes stay) and #0..#3 are final.
+  run resurrectedSetup =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveOn(1, 0, 1, 2))
+      .then(receiveOn(2, 0, 1, 3))
+      .then(receiveOn(1, 3, 1, 4))
+      .then(receiveOn(3, 0, 1, 5))
+      .then(receiveOn(5, 0, 1, 6))
+      .expect(activeHead.id == 6 and not(store.exists(b => b.id == 4)) and finals == Set(0, 1, 2, 3))
 }
 
-// FR2 before DEC-464: the highest tip, then the lower hash. Must reproduce AR-029. A crash may fall before a reclaim.
+// FR2 before DEC-464: the model must reproduce AR-029.
 module blocktreeHighestTip {
-  import blocktree(FR2_RULE = 0, CRASH_BEFORE_RECLAIM = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 0, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 5 and not(restartKeepsWeight))
-
-  // The restart resumes on #3, the highest tip; #4 stays a side branch.
-  run finalityTest = finalitySetup.expect(activeHead.id == 3 and maturedFinality and localFinality)
 }
 
-// FR2 before DEC-464: the highest tip, then the lower hash. Must reproduce AR-029. The reclaim is atomic with its head move.
-module blocktreeHighestTipAtomic {
-  import blocktree(FR2_RULE = 0, CRASH_BEFORE_RECLAIM = false, W = 4, H = 2, MAX_BLOCKS = 10).*
-
-  run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 5 and not(restartKeepsWeight))
-
-  // The restart resumes on #3, the highest tip; #4 stays a side branch.
-  run finalityTest = finalitySetup.expect(activeHead.id == 3 and maturedFinality and localFinality)
-}
-
-// FR2 as built (DEC-464): the FR21 order inside one tree. A crash may fall before a reclaim.
+// DEC-464 as built: the FR21 order over the whole durable tree.
 module blocktreeRanked {
-  import blocktree(FR2_RULE = 1, CRASH_BEFORE_RECLAIM = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 1, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
-  // The restart resumes on #4, the heavier but shorter branch; the bound,
-  // now measured from seq 2, admits #7 forking at genesis, which outranks #4
-  // and rewinds the final #1.
-  run finalityTest =
-    finalitySetup
+  // The restart resumes on #4; the bound, now measured from seq 2, admits a
+  // branch forking at genesis, which outranks #4 and rewinds the final #1.
+  run shorterHeavierTest =
+    shorterHeavierSetup
+      .then(restart)
       .expect(activeHead.id == 4)
       .then(receiveOn(0, 2, 2, 8))
-      .expect(activeHead.id == 5 and not(maturedFinality))
+      .expect(not(localFinality))
+
+  // The restart re-admits #4 and resumes on it, rewinding the final #2, #3.
+  run resurrectedTest =
+    resurrectedSetup.then(restart).expect(activeHead.id == 4 and not(localFinality))
 }
 
-// FR2 as built (DEC-464): the FR21 order inside one tree. The reclaim is atomic with its head move.
-module blocktreeRankedAtomic {
-  import blocktree(FR2_RULE = 1, CRASH_BEFORE_RECLAIM = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+// The head-mark rule (the Project Lead's concept, 2026-12-12).
+module blocktreeMarked {
+  import blocktree(FR2_RULE = 3, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
-  // The restart resumes on #4, the heavier but shorter branch; the bound,
-  // now measured from seq 2, admits #7 forking at genesis, which outranks #4
-  // and rewinds the final #1.
-  run finalityTest =
-    finalitySetup
-      .expect(activeHead.id == 4)
-      .then(receiveOn(0, 2, 2, 8))
-      .expect(activeHead.id == 5 and not(maturedFinality))
+  run shorterHeavierTest = shorterHeavierSetup.then(restart).expect(activeHead.id == 3 and safety)
+
+  run resurrectedTest = resurrectedSetup.then(restart).expect(activeHead.id == 6 and safety)
 }
 
-// Candidate: value, then the highest tip sequence, then the lower hash. A crash may fall before a reclaim.
-module blocktreeHeavierThenHigher {
-  import blocktree(FR2_RULE = 2, CRASH_BEFORE_RECLAIM = true, W = 4, H = 2, MAX_BLOCKS = 10).*
-
-  run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
-
-  // The restart resumes on #4, the heavier but shorter branch; the bound,
-  // now measured from seq 2, admits #7 forking at genesis, which outranks #4
-  // and rewinds the final #1.
-  run finalityTest =
-    finalitySetup
-      .expect(activeHead.id == 4)
-      .then(receiveOn(0, 2, 2, 8))
-      .expect(activeHead.id == 5 and not(maturedFinality))
-}
-
-// Candidate: value, then the highest tip sequence, then the lower hash. The reclaim is atomic with its head move.
-module blocktreeHeavierThenHigherAtomic {
-  import blocktree(FR2_RULE = 2, CRASH_BEFORE_RECLAIM = false, W = 4, H = 2, MAX_BLOCKS = 10).*
-
-  run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
-
-  // The restart resumes on #4, the heavier but shorter branch; the bound,
-  // now measured from seq 2, admits #7 forking at genesis, which outranks #4
-  // and rewinds the final #1.
-  run finalityTest =
-    finalitySetup
-      .expect(activeHead.id == 4)
-      .then(receiveOn(0, 2, 2, 8))
-      .expect(activeHead.id == 5 and not(maturedFinality))
+// The head-mark rule on a larger window, for the simulator.
+module blocktreeMarkedW6 {
+  import blocktree(FR2_RULE = 3, W = 6, H = 3, MAX_BLOCKS = 12).*
 }
