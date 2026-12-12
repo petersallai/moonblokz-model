@@ -42,6 +42,12 @@ module blocktree {
   const MAX_TWINS: int
   // At most one twin conflict in a run (no second equivocation).
   const SINGLE_CONFLICT: bool
+  // An approved fact block for the conflict lifts the hold whichever twin
+  // it proves (false: only one proving the node's twin, as built).
+  const LIFT_BY_KEY: bool
+  // A penalty-only fact block for the conflict lifts the hold for a node
+  // whose own chain carries no approved one (a candidate fix, examined).
+  const PENALTY_LIFT: bool
   const W: int
   const H: int
   // Blocks ever created; bounds the state space.
@@ -223,14 +229,35 @@ module blocktree {
         and twinKey(byId(known, g.proves)) == twinKey(byId(known, f.proves))
     })
 
+  // `hd`'s chain carries a fact block for `y`'s conflict: approved, or
+  // penalty-only.
+  pure def approvedForKey(known: Set[Block], hd: Block, y: Block): bool =
+    hd.path.exists(q => {
+      val w = byId(known, q._1)
+      w.proves >= 0 and twinKey(byId(known, w.proves)) == twinKey(y) and approvedOn(known, hd, w.id)
+    })
+  pure def penaltyForKey(known: Set[Block], hd: Block, y: Block): bool =
+    hd.path.exists(q => {
+      val w = byId(known, q._1)
+      w.proves >= 0 and twinKey(byId(known, w.proves)) == twinKey(y) and not(roundOpening(known, w))
+    })
+
+  // Moving from a chain holding twin `y` (head `fromHd`) to `toHd` is
+  // allowed by FR70: an approved fact block proving `y`, or under the
+  // switches above one for `y`'s conflict.
+  pure def lifted(known: Set[Block], toHd: Block, fromHd: Block, y: Block): bool =
+    approvedProof(known, toHd, y.id)
+      or (LIFT_BY_KEY and approvedForKey(known, toHd, y))
+      or (PENALTY_LIFT and penaltyForKey(known, toHd, y) and not(approvedForKey(known, fromHd, y)))
+
   // FR70 hold: `h`'s first block off `hd`'s chain is a twin of `hd`'s block
-  // there, and `h`'s segment carries no approved fact block proving it.
+  // there, and the hold is not lifted.
   pure def held(known: Set[Block], h: Block, hd: Block): bool = {
     val q = forkSeq(h, hd) + 1
     val ci = pathIdAt(h, q)
     val ai = pathIdAt(hd, q)
     HOLD and ci >= 0 and ai >= 0 and byId(known, ci).creator == byId(known, ai).creator
-      and not(approvedProof(known, h, ai))
+      and not(lifted(known, h, hd, byId(known, ai)))
   }
 
   // Record the twin each key of `hd`'s chain adopted first.
@@ -248,7 +275,7 @@ module blocktree {
       val y = byId(known, p._1)
       toHd.path.forall(q => {
         val z = byId(known, q._1)
-        not(twinKey(z) == twinKey(y) and z.id != y.id) or approvedProof(known, toHd, y.id)
+        not(twinKey(z) == twinKey(y) and z.id != y.id) or lifted(known, toHd, fromHd, y)
       })
     })
 
@@ -572,14 +599,14 @@ module blocktree {
 
 // FR2 before DEC-464: the model must reproduce AR-029.
 module blocktreeHighestTip {
-  import blocktree(FR2_RULE = 0, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 0, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 5 and not(restartKeepsWeight))
 }
 
 // DEC-464 as built: the FR21 order over the whole durable tree.
 module blocktreeRanked {
-  import blocktree(FR2_RULE = 1, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 1, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -599,7 +626,7 @@ module blocktreeRanked {
 
 // The head-mark rule (the Project Lead's concept, 2026-12-12).
 module blocktreeMarked {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -646,20 +673,20 @@ module blocktreeMarked {
 
 // Calibration: without FR70's hold the node switches to the later twin.
 module blocktreeMarkedNoHold {
-  import blocktree(FR2_RULE = 3, HOLD = false, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = false, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run twinNoHoldTest = twinSetup.expect(activeHead.id == 5 and not(twinHold))
 }
 
 // The head-mark rule on a larger window, for the simulator.
 module blocktreeMarkedW6 {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
 }
 
 // DEC-277 with timely detection: every unapproved side stays at or below
 // `s + H − 1`.
 module blocktreeTimely {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run roundTimelyTest =
     init
@@ -674,7 +701,7 @@ module blocktreeTimely {
 
 // Calibration: without DEC-277 (a) an unapproved side runs past `s + H − 1`.
 module blocktreeTimelyNoFreeze {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = false, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = false, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run noFreezeTest =
     init
@@ -690,7 +717,7 @@ module blocktreeTimelyNoFreeze {
 // with no fact block while #3's side is still at its twin. No approval #3's
 // side gets can reach #2's side (`D = 2 < S_head − H + 1 = 3`).
 module blocktreeLateOneSide {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   run lateOneSideTest =
     init
@@ -721,13 +748,13 @@ module blocktreeLateOneSide {
 
 // DEC-277 with timely detection on a larger window, for the simulator.
 module blocktreeTimelyW6 {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
 }
 
 // Three twins of one conflict: an approval proving one of them does not lift
 // the hold for a node on the third.
 module blocktreeThreeTwins {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 
   // Creator 7 signs #2, #3 and #4 on #1 (s = 2); the node adopted #2 and
   // its fact block #5 proves #3. #3's side proves #4 (#6) and is approved
@@ -749,9 +776,47 @@ module blocktreeThreeTwins {
 // DEC-277's own setting: one twin pair, detected in time. Every unapproved
 // side stays at or below `s + H − 1`.
 module blocktreeTimelySingle {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
 }
 
 module blocktreeTimelySingleW6 {
-  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, W = 6, H = 3, MAX_BLOCKS = 12).*
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 2, SINGLE_CONFLICT = true, LIFT_BY_KEY = false, PENALTY_LIFT = false, W = 6, H = 3, MAX_BLOCKS = 12).*
+}
+
+// Three twins with the hold lifted by the conflict: the node on the third
+// twin follows the approved side.
+module blocktreeThreeTwinsKey {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = true, MAX_TWINS = 3, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = false, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  run threeTwinsKeyTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 4, 7, -1))
+      .then(receiveBy(1, 2, 1, 2, 7, -1))
+      .then(receiveBy(1, 0, 1, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 5, 9, 3))
+      .then(receiveBy(3, 1, 1, 6, 8, 4))
+      .then(receiveApproval(6, 0, 7, 6))
+      .expect(activeHead.id == 7 and approvalLiftsHold and safety)
+}
+
+// The candidate fix for one-sided late detection: a penalty-only fact block
+// lifts the hold for a node whose side has no approval.
+module blocktreeLatePenaltyLift {
+  import blocktree(FR2_RULE = 3, HOLD = true, FREEZE = true, TIMELY = false, MAX_TWINS = 2, SINGLE_CONFLICT = false, LIFT_BY_KEY = true, PENALTY_LIFT = true, W = 4, H = 2, MAX_BLOCKS = 10).*
+
+  // The stranded node of `lateOtherViewTest` now leaves for the late side —
+  // but its own round was still open: if it is approved later (the subgroup
+  // majority on its side), the node, at 5 > s + H − 1 = 3, can no longer
+  // switch back. The fix pulls nodes off a side that may still win.
+  run penaltyLiftDefectsTest =
+    init
+      .then(receiveOn(0, 0, 1, 1))
+      .then(receiveBy(1, 0, 1, 2, 7, -1))
+      .then(receiveBy(1, 0, 2, 3, 7, -1))
+      .then(receiveBy(2, 0, 1, 4, 9, 3))
+      .then(receiveOn(3, 1, 1, 5))
+      .then(receiveOn(5, 0, 1, 6))
+      .then(receiveBy(6, 0, 1, 7, 8, 2))
+      .expect(activeHead.id == 7 and activeHead.seq > 3 and openRound(created, byId(created, 4)) == 4)
 }
