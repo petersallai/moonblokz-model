@@ -1,0 +1,27 @@
+# moonblokz-model
+
+Formal models of the MoonBlokz consensus: abstract, executable specifications checked against the guarantees of the [blockchain security model](https://github.com/petersallai/moonblokz-info/blob/main/moonblokz-blockchain-security-model.md) (DEC-465, DEC-466). The models are derived from the [Blockchain PRD](https://github.com/petersallai/moonblokz-info/blob/main/moonblokz-blockchain-prd.md); on any divergence the PRD wins, and a divergence found here is a finding to raise, not to model around.
+
+## Models
+
+| File | Scope | Properties |
+|---|---|---|
+| `blocktree.qnt` | One node's block tree: Ready intake with the FR22 switch and FR21 admissibility (DEC-154), the FR58 bound and its reclaim, lazy deletion in the durable store (a freed slot keeps its bytes until reused), head marks, a crash at any point, the FR59 restart with the FR2 pick and the Ready-entry comparison | local finality (`localFinality`; `final` only once matured), no weight lost at a restart (`restartKeepsWeight`, AR-029), no heavier admissible head (`noHeavierHead`), the marked top is the head's sequence (`markedTopIsHead`); `safety` is the first three |
+
+Each model is a parameterized module plus concrete instance modules, one per rule variant; the instances are what the tools run. `blocktree.qnt` runs FR2's pick at a restart as `blocktreeHighestTip` (before DEC-464), `blocktreeRanked` (DEC-464 as built) and `blocktreeMarked` / `blocktreeMarkedW6` (the head-mark rule). Its scenario tests pin AR-029, a heavier but shorter branch, and a branch re-admitted from a freed slot.
+
+## Running
+
+Requires [Quint](https://quint.sh) (`npm i -g @informalsystems/quint`); `quint verify` also needs Java 21 or later.
+
+```sh
+quint test blocktree.qnt --main blocktreeMarked                     # scenario tests
+quint run blocktree.qnt --main blocktreeMarked --invariant safety \
+  --max-steps 14 --max-samples 60000                                 # random simulation
+quint verify blocktree.qnt --main blocktreeMarked --invariant safety \
+  --max-steps 6                                                      # every state up to the bound (Apalache)
+```
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
