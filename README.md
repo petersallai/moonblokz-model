@@ -32,3 +32,8 @@ quint run lifecycle.qnt --main lifecycleByz --invariant noFreeze \
 ## License
 
 MIT — see [LICENSE](./LICENSE).
+
+## Simulations
+
+`sims/twin_reversal.py` (O-052 check (1)): with no twin hold, how many confirmations a coalition's withheld twin can still overturn. The AR-020 vote model (FR37 steps 1-4, `vote_scale` 1000, `vote_interest` 100, the DEC-178 liveness credit at `H = 50`); at every position where a coalition member is top it builds a private branch while a member stays top and compares its value with the public chain's. `sims/twin_reversal_sweep.sh` runs the register's sweep (`N` 30 / 100 / 300, coalition 10-40 %, 3 or 18 honest transactions per block, 3 seeds) and prints the table; plain Python 3, about 5 s on 8 cores.
+
