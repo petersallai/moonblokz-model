@@ -74,6 +74,9 @@ module lifecycle {
   const BYZ: Set[int]
   const H: int
   const OBLIG: Set[int]
+  // DEC-265 clean slots: every position `q ≡ SLOT − 1 (mod SLOT)` carries no
+  // obligation (0: none beyond `OBLIG`). Today `SLOT = H`.
+  const SLOT: int
   const LAG: int
   const MAX_BLOCKS: int
   const MAX_TWINS: int
@@ -211,6 +214,8 @@ module lifecycle {
   def signedChild(n: int, pid: int): bool =
     blk.keys().exists(j => blk.get(j).creator == n and blk.get(j).parent == pid)
 
+  pure def due(q: int): bool = q.in(OBLIG) and (SLOT == 0 or q % SLOT != SLOT - 1)
+
   def complete(o: Block): bool =
     supp.filter(s => s._2 == o.id and members(o).contains(s._1)).size() >= need(o)
 
@@ -249,9 +254,9 @@ module lifecycle {
       val q = tip.seq + 1
       val c = complete(o)
       if (signedChild(n, tip.id)) Set()
-      else if (q.in(OBLIG) and q <= o.seq + H - 1 and (c or o.kind != ROUND))
+      else if (due(q) and q <= o.seq + H - 1 and (c or o.kind != ROUND))
         Set(mk(tip, nextId, n, REPLAY, 0, NOKEY, -1))
-      else if (c and not(q.in(OBLIG)) and q <= o.seq + H)
+      else if (c and not(due(q)) and q <= o.seq + H)
         Set(mk(tip, nextId, n, EVID, kOf(o), NOKEY, o.id))
       else Set()
     }).flatten()
@@ -540,12 +545,12 @@ module lifecycle {
 
 // Honest nodes only: the calibration (no split, no freeze expected).
 module lifecycleHonest {
-  import lifecycle(N = 5, BYZ = Set(), H = 3, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true).*
+  import lifecycle(N = 5, BYZ = Set(), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true).*
 }
 
 // One equivocator, timely delivery, no replays; DEC-500 / DEC-501 as built.
 module lifecycleByz {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true).*
 
   // Nested twins: the equivocator, a deviation proposer at 1, sends one
   // deviation to the top #1 and to #3, the other to #0, #2, #4; it gets the
@@ -582,22 +587,22 @@ module lifecycleByz {
 
 // The same before DEC-500 / DEC-501.
 module lifecycleByzBefore500 {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = false).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = false).*
 }
 
 // One equivocator with due replays at every position but the DEC-265 slots.
 module lifecycleByzReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true).*
 }
 
 // One equivocator signing three twins of one block (one conflict, DEC-474).
 module lifecycleThreeTwins {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true).*
 }
 
 // Five nodes, one equivocator: four honest nodes, so two sides can tie.
 module lifecycleTie {
-  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true).*
 
   // The equivocator, the top at 4, sends one twin to #0 and #1, the other
   // to #2 and #3. Each side opens a round and retries it; a round needs 3 of
@@ -630,22 +635,22 @@ module lifecycleTie {
 
 // H = 4 with no due replay (a run is its opener and its approval evidence).
 module lifecycleH4 {
-  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
 }
 
 // H = 4 with due replays at every position but the DEC-265 slots (3 mod 4).
 module lifecycleH4Replays {
-  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16), LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
 }
 
 // H = 5 with no due replay.
 module lifecycleH5 {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
 }
 
 // H = 5 with due replays at every position but the DEC-265 slots (4 mod 5).
 module lifecycleH5Replays {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
 }
 
 // H1 — a twin learned while an honest ordinary deviation run is open.
@@ -653,7 +658,7 @@ module lifecycleH5Replays {
 // #5. #1, rank 1 at 6, deviates before #6 reaches it; the fact block must
 // wait for the run's approval evidence (FR71, DEC-281).
 module lifecycleRunReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(7, 8), LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(7, 8), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
 
   run prefix =
     init
@@ -689,7 +694,7 @@ module lifecycleRunReplays {
 // 7, the round opens at 8 ≤ s + H − 1, is approved by the majority side, and
 // lifts #0's hold.
 module lifecycleRunNoReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(), LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true).*
 
   run deviationRunLeavesRoomTest =
     init
@@ -744,4 +749,122 @@ module lifecycleRunNoReplays {
       .then(createKind(1, EVID)).then(syncHonest)
       .expect(liveness and HONEST.forall(n => hdOf.get(n) == 9)
         and candidates(0).filter(b => b.kind == EVID).size() == 0)
+}
+
+// DEC-265's clean-slot spacing, today `H` and the candidate `H / 2`, with a
+// due replay at every other position (the worst case). Two equivocators:
+// #5 the top at 5, #4 a round opener in T2.
+//
+// T1 (H1): an honest deviation at 6 opened before the twin of 5 reached
+// it. T2 (DEC-476): the round opener at 6 equivocates its fact block, so the
+// second conflict sits inside the first round's frozen run.
+module lifecycleSlotH {
+  import lifecycle(N = 6, BYZ = Set(4, 5), H = 6, OBLIG = 1.to(30), SLOT = 6, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true).*
+
+  run base =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(5, NORMAL))
+      .then(equivocate(5))
+
+  run t1 =
+    base
+      .then(deliver(1, 5)).then(deliver(2, 5)).then(deliver(3, 5)).then(deliver(4, 5))
+      .then(deliver(0, 6))
+      .then(createKind(1, DEV))
+      .then(syncHonest).then(sync(4))
+      .then(createKind(0, ROUND))
+      .then(support(0, 8))
+      .then(support(2, 7)).then(support(3, 7)).then(support(4, 7))
+
+  run t2 =
+    base
+      .then(deliver(0, 5)).then(deliver(1, 5)).then(deliver(2, 5)).then(deliver(3, 5)).then(deliver(4, 5))
+      .then(syncHonest).then(sync(4))
+      .then(createKind(4, ROUND))
+      .then(equivocate(7))
+      .then(deliver(0, 7)).then(deliver(1, 7)).then(deliver(2, 7)).then(deliver(3, 8))
+      .then(syncHonest)
+      .then(support(0, 7)).then(support(1, 7)).then(support(2, 7)).then(support(4, 7))
+
+  // Replays at 7..10, the approval evidence at the slot 11: the fact block's
+  // first position 12 lies past `s + H` — no fact block at all; #0 stranded.
+  run slotHDeviationRunTest =
+    t1
+      .then(createKind(1, REPLAY)).then(syncHonest)
+      .then(createKind(1, REPLAY)).then(syncHonest)
+      .then(createKind(1, REPLAY)).then(syncHonest)
+      .then(createKind(1, REPLAY)).then(syncHonest)
+      .then(createKind(1, EVID)).then(syncHonest)
+      .expect(not(unapprovedBounded)
+        and HONEST.forall(n => candidates(n).forall(b => not(isFact(b)))))
+
+  // The round's replays at 7..10 and its approval evidence at 11: the second
+  // conflict's fact block at 12 = s₂ + H is penalty-only; #3 on the twin
+  // fact block is stranded.
+  run slotHFrozenRunTest =
+    t2
+      .then(createKind(4, REPLAY)).then(syncHonest)
+      .then(createKind(4, REPLAY)).then(syncHonest)
+      .then(createKind(4, REPLAY)).then(syncHonest)
+      .then(createKind(4, REPLAY)).then(syncHonest)
+      .then(createKind(4, EVID)).then(syncHonest)
+      .then(createKind(0, PEN)).then(syncHonest)
+      .expect(not(unapprovedBounded) and hdOf.get(3) == 8)
+}
+
+module lifecycleSlotHalf {
+  import lifecycle(N = 6, BYZ = Set(4, 5), H = 6, OBLIG = 1.to(30), SLOT = 3, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true).*
+
+  run base =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(4)).then(sync(5))
+      .then(createKind(5, NORMAL))
+      .then(equivocate(5))
+
+  // T1: one replay at 7, the approval evidence at the slot 8; the top at 9
+  // opens the round, which the majority side approves (its replay at 10, its
+  // approval evidence at the slot 11) and #0 switches.
+  run slotHalfDeviationRunTest =
+    base
+      .then(deliver(1, 5)).then(deliver(2, 5)).then(deliver(3, 5)).then(deliver(4, 5))
+      .then(deliver(0, 6))
+      .then(createKind(1, DEV))
+      .then(syncHonest).then(sync(4))
+      .then(createKind(0, ROUND))
+      .then(support(0, 8))
+      .then(support(2, 7)).then(support(3, 7)).then(support(4, 7))
+      .then(createKind(1, REPLAY)).then(syncHonest).then(sync(4))
+      .then(createKind(1, EVID)).then(syncHonest).then(sync(4))
+      .then(createKind(3, ROUND)).then(syncHonest).then(sync(4))
+      .then(support(1, 11)).then(support(2, 11)).then(support(3, 11)).then(support(4, 11))
+      .then(createKind(3, REPLAY)).then(syncHonest)
+      .then(createKind(3, EVID)).then(syncHonest)
+      .expect(unapprovedBounded and HONEST.forall(n => hdOf.get(n) == 13))
+
+  // T2: the round's replay at 7 and its approval evidence at the slot 8; the
+  // second conflict's round opens at 9 ≤ s₂ + H − 1, is approved, and #3
+  // leaves the twin fact block.
+  run slotHalfFrozenRunTest =
+    base
+      .then(deliver(0, 5)).then(deliver(1, 5)).then(deliver(2, 5)).then(deliver(3, 5)).then(deliver(4, 5))
+      .then(syncHonest).then(sync(4))
+      .then(createKind(4, ROUND))
+      .then(equivocate(7))
+      .then(deliver(0, 7)).then(deliver(1, 7)).then(deliver(2, 7)).then(deliver(3, 8))
+      .then(syncHonest)
+      .then(support(0, 7)).then(support(1, 7)).then(support(2, 7)).then(support(4, 7))
+      .then(createKind(4, REPLAY)).then(syncHonest)
+      .then(createKind(4, EVID)).then(syncHonest)
+      .then(createKind(0, ROUND)).then(syncHonest)
+      .then(support(0, 11)).then(support(1, 11)).then(support(2, 11))
+      .then(createKind(0, REPLAY)).then(syncHonest)
+      .then(createKind(0, EVID)).then(syncHonest)
+      .expect(unapprovedBounded and HONEST.forall(n => hdOf.get(n) == 13))
 }
