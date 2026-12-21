@@ -108,6 +108,37 @@ module lifecycle {
   // a heavier block at `p`. Empty: an exact off-chain mechanism, the
   // assumption of every instance before Story 9.3.
   const OFF_SEED: Set[int]
+  // DEC-519 (Story 9.4): FR50 trigger 2. Judged at the parent `h` of the
+  // next position `q = h.seq + 1`: no run is open at `h` (`q` is not a run
+  // position), no obligation is due at `q` (`OBLIG`) and `q` is not a clean
+  // slot, and more than `SPACING` positions separate `h` from the latest
+  // balance block on `h`'s chain (genesis counts as one: the window is
+  // abstracted away, every position is past `W`). Where it holds, the block
+  // at `q` is the balance block (content is abstracted: a normal block or a
+  // deviation that carries it, `bal`). `OBLIG` replays are other kinds and
+  // do not reset the spacing. 0: no trigger 2 (every instance before 9.4).
+  const SPACING: int
+  // Story 9.4: the mempool is empty wherever trigger 2 holds (its creation
+  // trigger: the top makes the balance block at once; a lower rank once the
+  // obligation arms its grace schedule, `ARM_DUE`, O-054 / DEC-535).
+  const QUIET_T2: bool
+  // Story 9.4: trigger 2 before a due fact block (the ratified order,
+  // DEC-543; DEC-519 had rejected it); `false`: the fact block goes first
+  // (DEC-519's original order, kept for the comparison instances).
+  const T2_FIRST: bool
+  // Story 9.4: penalty-only fact blocks without the hold (DEC-503..505): a
+  // node outside a run that holds both twins of a conflict `(c, s, P)` with
+  // `s ≥ q − H` and no fact block for it on its chain makes one at `q` — the
+  // top in normal form, a lower rank in deviation form (an ordinary
+  // deviation run, DEC-281), DEC-200's sibling re-proposes it (DEC-505).
+  // `false`: no fact block at all with `HOLD = false` (the earlier instances;
+  // the penalty is block content outside the model).
+  const PENALTY: bool
+  // Story 9.4: inside a run, a sibling's grace schedule is armed when the
+  // opener's position owed trigger 2, whatever the opener's kind (a fact
+  // block may stand there, fact first). `false`: armed only by a balance
+  // opener (DEC-540's kind test as built).
+  const ARM_OWED: bool
 
   pure val NODES = 0.to(N - 1)
   pure val HONEST = NODES.exclude(BYZ)
@@ -128,12 +159,12 @@ module lifecycle {
   // conflict. `approves`: the opener an approval evidence closes.
   type Block = {
     id: int, parent: int, seq: int, creator: int, kind: int, round: int,
-    proves: Key, approves: int, cum: int, anc: int -> int
+    proves: Key, approves: int, cum: int, anc: int -> int, bal: bool
   }
 
   pure val GENESIS: Block = {
     id: 0, parent: -1, seq: 0, creator: -1, kind: NORMAL, round: 0,
-    proves: NOKEY, approves: -1, cum: 0, anc: Map(0 -> 0)
+    proves: NOKEY, approves: -1, cum: 0, anc: Map(0 -> 0), bal: false
   }
 
   var blk: int -> Block
@@ -164,7 +195,7 @@ module lifecycle {
   pure def mk(p: Block, id: int, n: int, kind: int, k: int, pr: Key, ap: int): Block = {
     id: id, parent: p.id, seq: p.seq + 1, creator: n, kind: kind, round: k,
     proves: pr, approves: ap, cum: p.cum + valueOf(kind, n, p.seq + 1, k),
-    anc: p.anc.put(p.seq + 1, id)
+    anc: p.anc.put(p.seq + 1, id), bal: false
   }
 
   // FR21: branch value, then the lower hash (here the id).
@@ -243,6 +274,19 @@ module lifecycle {
 
   pure def due(q: int): bool = q.in(OBLIG) and (SLOT == 0 or q % SLOT != SLOT - 1)
 
+  pure def isSlot(q: int): bool = SLOT > 0 and q % SLOT == SLOT - 1
+
+  // The latest balance block on `h`'s chain (genesis: 0).
+  pure def lastBal(bm: int -> Block, h: Block): int =
+    chain(bm, h).filter(b => b.bal).fold(0, (m, b) => if (b.seq > m) b.seq else m)
+
+  // FR50 trigger 2 (DEC-519) at `h` for the next position.
+  pure def trigger2(bm: int -> Block, h: Block): bool = {
+    val q = h.seq + 1
+    SPACING > 0 and openRun(bm, h) < 0 and not(due(q)) and not(isSlot(q))
+      and h.seq - lastBal(bm, h) > SPACING
+  }
+
   def complete(o: Block): bool =
     supp.filter(s => s._2 == o.id and members(o).contains(s._1)).size() >= need(o)
 
@@ -301,23 +345,33 @@ module lifecycle {
       val d = blk.get(o)
       val p = blk.get(d.parent)
       val kd = rank(n, d.seq)
+      // Trigger 2 at the run's parent: the opener's position owed it.
+      val tp = trigger2(blk, p)
+      // The opener's position had an empty mempool.
+      val quietOpen = d.seq.in(QUIET) or (QUIET_T2 and tp)
+      // Its obligation arms the sibling's schedule (O-054; DEC-540 for a
+      // balance opener; `ARM_OWED` for any opener at a trigger-2 position).
+      val armed = ARM_DUE and (d.seq.in(QUIET) or d.bal or (ARM_OWED and tp))
       if (d.creator == n or signedChild(n, d.parent) or kd == 0) own
       else if (not(SIB_RUN) and h.id != o) own
       // The sibling waits for its grace rank (`sibling_due`: `grace_rank > 0`);
       // inside a run the schedule arms only on the run's own fill, so at a
       // quiet position it needs the due obligation to arm it (O-054).
-      else if (d.seq.in(QUIET) and not(ARM_DUE)) own
+      else if (quietOpen and not(armed)) own
       else if (d.kind == ROUND)
         (if (kd > d.round) own.union(Set(mk(p, nextId, n, ROUND, kd, d.proves, -1))) else own)
-      else if (d.kind == DEV) own.union(Set(mk(p, nextId, n, DEV, 0, NOKEY, -1)))
+      else if (d.kind == DEV) own.union(Set({ ...mk(p, nextId, n, DEV, 0, NOKEY, -1), bal: tp }))
       else if (DEV_FORM) own.union(Set(mk(p, nextId, n, PEN, 0, d.proves, -1)))
       else own
     } else if (signedChild(n, h.id)) own
     else {
-      val ys = if (HOLD) dueProofs(n, h) else Set()
-      val rounds = ys.filter(y => q <= y.seq + H - 1)
-      val pens = ys.filter(y => q == y.seq + H)
-      val b =
+      val t = trigger2(blk, h)
+      // A due fact block waits behind trigger 2 with `T2_FIRST` (DEC-543);
+      // without it, it goes first (DEC-519's original order).
+      val ys = if ((HOLD or PENALTY) and not(t and T2_FIRST)) dueProofs(n, h) else Set()
+      val rounds = if (HOLD) ys.filter(y => q <= y.seq + H - 1) else Set()
+      val pens = if (HOLD) ys.filter(y => q == y.seq + H) else ys
+      val b0 =
         if (rounds.size() > 0) {
           val y = lowest(rounds)
           if (k == 0 or DEV_FORM) mk(h, nextId, n, ROUND, k, twinKey(y), -1)
@@ -328,11 +382,14 @@ module lifecycle {
           else mk(h, nextId, n, DEV, 0, NOKEY, -1)
         } else if (k == 0) mk(h, nextId, n, NORMAL, 0, NOKEY, -1)
         else mk(h, nextId, n, DEV, 0, NOKEY, -1)
-      // A quiet position: only a due replay is creatable, by a lower rank
-      // only once the obligation arms the grace schedule (O-054).
-      // A fact block is mandatory work and does not wait (FR71).
-      if (q.in(QUIET) and (b.kind == NORMAL or b.kind == DEV)
-        and (not(due(q)) or (k > 0 and not(ARM_DUE)))) own
+      // Where trigger 2 holds, a normal block or a deviation is the balance block.
+      val b = if (t and (b0.kind == NORMAL or b0.kind == DEV)) { ...b0, bal: true } else b0
+      // A quiet position: only due mandatory work (a replay, trigger 2) is
+      // creatable, by a lower rank only once it arms the grace schedule
+      // (O-054). A fact block is mandatory work and does not wait (FR71).
+      val quietHere = q.in(QUIET) or (QUIET_T2 and t)
+      if (quietHere and (b.kind == NORMAL or b.kind == DEV)
+        and (not(due(q) or t) or (k > 0 and not(ARM_DUE)))) own
       else own.union(Set(b))
     }
   }
@@ -574,6 +631,9 @@ module lifecycle {
   val noApproval: bool = blk.keys().forall(j => blk.get(j).kind != EVID)
   val noApprovedRound: bool = blk.keys().forall(j => blk.get(j).kind != EVID
     or blk.get(blk.get(j).approves).kind != ROUND)
+  // Story 9.4: trigger 2 never fires / no fact block is ever made.
+  val noTrigger2: bool = blk.keys().forall(j => not(blk.get(j).bal))
+  val noFactBlock: bool = blk.keys().forall(j => not(isFact(blk.get(j))))
   val noTwinOnTwoHeads: bool = HONEST.forall(a => HONEST.forall(b => {
     val f = forkSeq(hd(a), hd(b))
     f + 1 > hd(a).seq or f + 1 > hd(b).seq
@@ -583,12 +643,12 @@ module lifecycle {
 
 // Honest nodes only: the calibration (no split, no freeze expected).
 module lifecycleHonest {
-  import lifecycle(N = 5, BYZ = Set(), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // One equivocator, timely delivery, no replays; DEC-500 / DEC-501 as built.
 module lifecycleByz {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   // Nested twins: the equivocator, a deviation proposer at 1, sends one
   // deviation to the top #1 and to #3, the other to #0, #2, #4; it gets the
@@ -625,22 +685,22 @@ module lifecycleByz {
 
 // The same before DEC-500 / DEC-501.
 module lifecycleByzBefore500 {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = false, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = false, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // One equivocator with due replays at every position but the DEC-265 slots.
 module lifecycleByzReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // One equivocator signing three twins of one block (one conflict, DEC-474).
 module lifecycleThreeTwins {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // Five nodes, one equivocator: four honest nodes, so two sides can tie.
 module lifecycleTie {
-  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   // The equivocator, the top at 4, sends one twin to #0 and #1, the other
   // to #2 and #3. Each side opens a round and retries it; a round needs 3 of
@@ -673,22 +733,22 @@ module lifecycleTie {
 
 // H = 4 with no due replay (a run is its opener and its approval evidence).
 module lifecycleH4 {
-  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // H = 4 with due replays at every position but the DEC-265 slots (3 mod 4).
 module lifecycleH4Replays {
-  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 4, OBLIG = Set(1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // H = 5 with no due replay.
 module lifecycleH5 {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // H = 5 with due replays at every position but the DEC-265 slots (4 mod 5).
 module lifecycleH5Replays {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // H1 — a twin learned while an honest ordinary deviation run is open.
@@ -696,7 +756,7 @@ module lifecycleH5Replays {
 // #5. #1, rank 1 at 6, deviates before #6 reaches it; the fact block must
 // wait for the run's approval evidence (FR71, DEC-281).
 module lifecycleRunReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(7, 8), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(7, 8), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   run prefix =
     init
@@ -732,7 +792,7 @@ module lifecycleRunReplays {
 // 7, the round opens at 8 ≤ s + H − 1, is approved by the majority side, and
 // lifts #0's hold.
 module lifecycleRunNoReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   run deviationRunLeavesRoomTest =
     init
@@ -797,7 +857,7 @@ module lifecycleRunNoReplays {
 // it. T2 (DEC-476): the round opener at 6 equivocates its fact block, so the
 // second conflict sits inside the first round's frozen run.
 module lifecycleSlotH {
-  import lifecycle(N = 6, BYZ = Set(4, 5), H = 6, OBLIG = 1.to(30), SLOT = 6, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4, 5), H = 6, OBLIG = 1.to(30), SLOT = 6, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   run base =
     init
@@ -855,7 +915,7 @@ module lifecycleSlotH {
 }
 
 module lifecycleSlotHalf {
-  import lifecycle(N = 6, BYZ = Set(4, 5), H = 6, OBLIG = 1.to(30), SLOT = 3, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4, 5), H = 6, OBLIG = 1.to(30), SLOT = 3, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   run base =
     init
@@ -910,7 +970,7 @@ module lifecycleSlotHalf {
 // O-052 (amended): the same equivocators with no hold and no rounds. Liveness
 // here is `noPermanentSplit and noFreeze` (`unapprovedBounded` is about rounds).
 module lifecycleNoHoldTie {
-  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -932,7 +992,7 @@ module lifecycleNoHoldTie {
 }
 
 module lifecycleNoHoldByz {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -952,19 +1012,19 @@ module lifecycleNoHoldByz {
 }
 
 module lifecycleNoHoldThreeTwins {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleNoHoldReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleNoHoldTwoByz {
-  import lifecycle(N = 6, BYZ = Set(4, 5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4, 5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
@@ -972,80 +1032,80 @@ module lifecycleNoHoldTwoByz {
 // Controls for the hold-free runs: no equivocation at all (`MAX_TWINS = 1`),
 // and the hold-free equivocator with a one-creation delivery lag.
 module lifecycleNoTwinControl {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleNoHoldByzLag1 {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 // LAG = 1, with and without the hold: the twin effect alone.
 module lifecycleL1HoldTie {
-  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 module lifecycleL1NoHoldTie {
-  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 module lifecycleL1HoldByz {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 module lifecycleL1NoHoldByz {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 module lifecycleL1HoldThreeTwins {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 module lifecycleL1NoHoldThreeTwins {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 3, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 module lifecycleL1HoldReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 module lifecycleL1NoHoldReplays {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleL1NoTwinControl {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 // H = 5: room inside the switch bound for a run and a delivery lag.
 module lifecycleH5L1Hold {
-  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleH5L1NoHold {
-  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleH5L1NoTwin {
-  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 1, DEV_FORM = true, HOLD = true, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
@@ -1058,7 +1118,7 @@ module lifecycleH5L1NoTwin {
 
 // As built (`api/sibling.rs` `sibling_due`: the head is `d1`).
 module lifecycleSiblingAsBuilt {
-  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(2), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(2), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -1079,7 +1139,7 @@ module lifecycleSiblingAsBuilt {
 
 // The widened precondition (O-055): the head lies in the run open at `p`.
 module lifecycleSiblingRun {
-  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(2), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(2), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -1102,26 +1162,26 @@ module lifecycleSiblingRun {
 // Random runs, both ways (hold-free, H = 3 and H = 5, replays at every
 // position but the slots).
 module lifecycleNoHoldReplaysAsBuilt {
-  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 3, OBLIG = Set(1, 3, 4, 6, 7, 9, 10, 12), SLOT = 0, LAG = 2, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleNoHoldH5Replays {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleNoHoldH5ReplaysAsBuilt {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 // The hold-bearing replay instance as built (for `unapprovedBounded`).
 module lifecycleH5ReplaysAsBuilt {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = true, SIB_RUN = false, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 }
 
 // ---- Story 9.2: O-054 (a due replay with an empty mempool) ----
@@ -1130,7 +1190,7 @@ module lifecycleH5ReplaysAsBuilt {
 // mempool is empty; its top, #3, is silent.
 
 module lifecycleQuietUnarmed {
-  import lifecycle(N = 5, BYZ = Set(3), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = false, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(3), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = false, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -1147,7 +1207,7 @@ module lifecycleQuietUnarmed {
 // silent; a node whose schedule is unarmed (a restart, or it joined the run
 // by a switch) gets no grace rank inside the run: no DEC-200 sibling.
 module lifecycleQuietRunUnarmed {
-  import lifecycle(N = 5, BYZ = Set(3, 4), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = false, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(3, 4), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = false, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -1165,7 +1225,7 @@ module lifecycleQuietRunUnarmed {
 // too; #0, rank 2 at 3, re-proposes the replay as its DEC-200 sibling, #1 and
 // #2 complete its package, and its approval evidence lands at 4.
 module lifecycleQuietRunArmed {
-  import lifecycle(N = 5, BYZ = Set(3, 4), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(3, 4), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -1183,7 +1243,7 @@ module lifecycleQuietRunArmed {
 }
 
 module lifecycleQuietArmed {
-  import lifecycle(N = 5, BYZ = Set(3), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 5, BYZ = Set(3), H = 5, OBLIG = Set(3), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(3), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -1203,13 +1263,13 @@ module lifecycleQuietArmed {
 // Random runs: an empty mempool at every due position (replays everywhere
 // but the DEC-265 slots, `SLOT = H`), one silent-capable equivocator.
 module lifecycleQuietSlotsUnarmed {
-  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = 1.to(30).filter(q => q % 5 != 4), ARM_DUE = false, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = 1.to(30).filter(q => q % 5 != 4), ARM_DUE = false, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
 
 module lifecycleQuietSlotsArmed {
-  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = 1.to(30).filter(q => q % 5 != 4), ARM_DUE = true, OFF_SEED = Set()).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = 1.to(30).filter(q => q % 5 != 4), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
@@ -1223,7 +1283,7 @@ module lifecycleQuietSlotsArmed {
 
 // The interim rule: no balance replay off the active branch.
 module lifecycleSiblingRunSeedInterim {
-  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(2), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(2)).*
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(2), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(2), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 
@@ -1249,7 +1309,7 @@ module lifecycleSiblingRunSeedInterim {
 // Random runs: every due position owes a balance replay, hold-free, H = 5
 // (the exact counterpart is `lifecycleNoHoldH5Replays`).
 module lifecycleNoHoldH5ReplaysSeedInterim {
-  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16)).*
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
@@ -1257,7 +1317,266 @@ module lifecycleNoHoldH5ReplaysSeedInterim {
 // The same with the DEC-265 slots and empty mempools at every due position
 // (the exact counterpart is `lifecycleQuietSlotsArmed`).
 module lifecycleQuietSlotsArmedSeedInterim {
-  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = 1.to(30).filter(q => q % 5 != 4), ARM_DUE = true, OFF_SEED = 1.to(30)).*
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = 1.to(30).filter(q => q % 5 != 4), ARM_DUE = true, OFF_SEED = 1.to(30), SPACING = 0, QUIET_T2 = false, T2_FIRST = false, PENALTY = false, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+// ---- Story 9.4: DEC-519 (FR50 trigger 2, the spacing-driven balance block) ----
+//
+// Hold-free (DEC-503). Trigger 2 depends on the branch (the spacing since its
+// latest balance block), is void inside a run and at a clean slot, yields to
+// a due fact block, and is a creation trigger on a quiet chain.
+
+// A quiet chain: blocks 1..3 have traffic; at 4 trigger 2 holds (3 − 0 > 2)
+// and the mempool is empty; its top, #4, is silent.
+module lifecycleT2QuietUnarmed {
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = false, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = true, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+
+  // Trigger 2 not arming the grace schedule: no fallback may make the
+  // balance block; nothing happens until traffic.
+  run t2SilentTopStallsTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest)
+      .then(createKind(2, NORMAL)).then(syncHonest)
+      .then(createKind(3, NORMAL)).then(syncHonest)
+      .expect(quiescent and trigger2(blk, hd(0))
+        and HONEST.forall(n => hdOf.get(n) == 3))
+}
+
+module lifecycleT2QuietArmed {
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = true, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+
+  // O-054 / DEC-535 for trigger 2: #0, rank 1 at 4, makes the balance block
+  // in deviation form; #1 and #2 complete its package, its approval evidence
+  // lands at 5, and the spacing starts again from 4.
+  run t2ArmedFallbackTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest)
+      .then(createKind(2, NORMAL)).then(syncHonest)
+      .then(createKind(3, NORMAL)).then(syncHonest)
+      .then(createKind(0, DEV)).then(syncHonest)
+      .then(support(1, 4)).then(support(2, 4))
+      .then(createKind(0, EVID)).then(syncHonest)
+      .expect(B(4).bal and HONEST.forall(n => hdOf.get(n) == 5)
+        and not(trigger2(blk, hd(0))) and noFreeze)
+}
+
+// Trigger 2 is void inside a run (DEC-519 (iv)): #4, rank 1 at 3, deviates at
+// an ordinary position; at its head the spacing exceeds 2, but the run's
+// position owes nothing, so its approval evidence closes it at 4; trigger 2
+// holds after it, and the top at 5 makes the balance block.
+module lifecycleT2Run {
+  import lifecycle(N = 5, BYZ = Set(), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = false, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  run t2VoidInsideARunTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest)
+      .then(createKind(2, NORMAL)).then(syncHonest)
+      .then(createKind(4, DEV)).then(syncHonest)
+      .then(support(0, 3)).then(support(1, 3))
+      .expect(not(trigger2(blk, hd(0))) and not(B(3).bal))
+      .then(createKind(4, EVID)).then(syncHonest)
+      .expect(trigger2(blk, hd(0)))
+      .then(createKind(0, NORMAL)).then(syncHonest)
+      .expect(B(5).bal and HONEST.forall(n => hdOf.get(n) == 5))
+}
+
+// The fact-block precedence (DEC-519 (v), DEC-506): H = 6, clean slots at
+// `K = H / 2` (2 mod 3), replays due everywhere but 9 and 12. #5, the top at
+// 5, equivocates. An honest deviation run (#1 at 6) is open when the twin
+// arrives; its replay at 7 and its approval evidence at the slot 8 delay the
+// fact block once (DEC-506's budget). At 9 trigger 2 holds (8 − 0 > 7), the
+// top #3 is silent and #4, rank 1, holds both twins.
+module lifecycleT2FactFirst {
+  import lifecycle(N = 6, BYZ = Set(5), H = 6, OBLIG = 1.to(30).exclude(Set(9, 12)), SLOT = 3, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 7, QUIET_T2 = false, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  run prefix =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(5, NORMAL))
+      .then(deliver(0, 5)).then(deliver(1, 5)).then(deliver(2, 5)).then(deliver(3, 5)).then(deliver(4, 5))
+      .then(equivocate(5))
+      .then(createKind(1, DEV))
+      .then(syncHonest).then(sync(5))
+      .then(support(2, 7)).then(support(3, 7)).then(support(4, 7))
+      .then(createKind(1, REPLAY)).then(syncHonest).then(sync(5))
+      .then(createKind(1, EVID)).then(syncHonest).then(sync(5))
+
+  // Fact first: #4 makes the fact block at 9 ≤ s + H in deviation form; its
+  // run carries the replay at 10 and closes at the slot 11; trigger 2 holds
+  // at 12 and the top #0 makes the balance block.
+  run factFirstLandsThePenaltyTest =
+    prefix
+      .expect(trigger2(blk, hd(4)))
+      .then(createKind(4, PEN)).then(syncHonest).then(sync(5))
+      .then(support(0, 10)).then(support(1, 10)).then(support(2, 10))
+      .then(createKind(4, REPLAY)).then(syncHonest).then(sync(5))
+      .then(createKind(4, EVID)).then(syncHonest).then(sync(5))
+      .then(createKind(0, NORMAL)).then(syncHonest)
+      .expect(isFact(B(10)) and B(13).bal and HONEST.forall(n => hdOf.get(n) == 13))
+}
+
+// The same with trigger 2 first (DEC-519's rejected alternative): #4's
+// balance block at 9 opens a second run, and past its approval evidence at
+// 11 the fact block's last position `s + H = 11` is gone — no node can make
+// it any more.
+module lifecycleT2First {
+  import lifecycle(N = 6, BYZ = Set(5), H = 6, OBLIG = 1.to(30).exclude(Set(9, 12)), SLOT = 3, LAG = 2, MAX_BLOCKS = 20, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 7, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = true).*
+
+  run t2FirstLosesThePenaltyTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(5))
+      .then(createKind(5, NORMAL))
+      .then(deliver(0, 5)).then(deliver(1, 5)).then(deliver(2, 5)).then(deliver(3, 5)).then(deliver(4, 5))
+      .then(equivocate(5))
+      .then(createKind(1, DEV))
+      .then(syncHonest).then(sync(5))
+      .then(support(2, 7)).then(support(3, 7)).then(support(4, 7))
+      .then(createKind(1, REPLAY)).then(syncHonest).then(sync(5))
+      .then(createKind(1, EVID)).then(syncHonest).then(sync(5))
+      .then(createKind(4, DEV)).then(syncHonest).then(sync(5))
+      .then(support(0, 10)).then(support(1, 10)).then(support(2, 10))
+      .then(createKind(4, REPLAY)).then(syncHonest).then(sync(5))
+      .then(createKind(4, EVID)).then(syncHonest).then(sync(5))
+      .expect(B(10).bal and noFactBlock
+        and HONEST.forall(n => hdOf.get(n) == 12 and candidates(n).forall(b => not(isFact(b)))))
+}
+
+// A fact block as the opener at a quiet trigger-2 position. #4 (rank 1 at 8,
+// the top #3 silent) holds both twins of its own block 4, makes the fact
+// block in deviation form at 8 (fact first) and falls silent with its package
+// complete. Every honest head is the opener; the top's block at 8 is not a
+// head extension.
+module lifecycleT2FactOpenerKind {
+  import lifecycle(N = 5, BYZ = Set(3, 4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 16, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 6, QUIET_T2 = true, T2_FIRST = false, PENALTY = true, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+
+  run traffic =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(0, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+
+  // As built (DEC-540's kind test): the fact opener arms nothing, so no
+  // honest node may make the DEC-200 sibling; nothing happens until traffic.
+  run factOpenerStallsTest =
+    traffic
+      .then(equivocate(4))
+      .then(createKind(4, PEN)).then(syncHonest)
+      .then(support(0, 9)).then(support(1, 9)).then(support(2, 9))
+      .expect(quiescent and trigger2(blk, B(7)) and HONEST.forall(n => hdOf.get(n) == 9))
+
+  // Control: without the twin #4 makes the balance block, whose kind arms
+  // the sibling's schedule (DEC-540); #0 re-proposes it, #1 and #2 complete
+  // its package, and its approval evidence lands at 9.
+  run balanceOpenerArmsTheSiblingTest =
+    traffic
+      .then(createKind(4, DEV)).then(syncHonest)
+      .then(support(0, 8)).then(support(1, 8)).then(support(2, 8))
+      .then(createKind(0, DEV)).then(syncHonest)
+      .then(support(1, 9)).then(support(2, 9))
+      .then(createKind(0, EVID)).then(syncHonest)
+      .expect(B(8).bal and B(9).bal and HONEST.forall(n => hdOf.get(n) == 10))
+}
+
+// The same with the owed position arming the schedule (`ARM_OWED`): #0
+// re-proposes the fact block (DEC-505), #1 and #2 complete its package, its
+// approval evidence lands at 9, and trigger 2 then holds at 10.
+module lifecycleT2FactOpenerOwed {
+  import lifecycle(N = 5, BYZ = Set(3, 4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 2, MAX_BLOCKS = 16, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 6, QUIET_T2 = true, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+
+  run factOpenerSiblingConvergesTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(0, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(3)).then(sync(4))
+      .then(equivocate(4))
+      .then(createKind(4, PEN)).then(syncHonest)
+      .then(support(0, 9)).then(support(1, 9)).then(support(2, 9))
+      .then(createKind(0, PEN)).then(syncHonest)
+      .then(support(1, 10)).then(support(2, 10))
+      .then(createKind(0, EVID)).then(syncHonest)
+      .expect(HONEST.forall(n => hdOf.get(n) == 11) and trigger2(blk, B(11)) and noFreeze)
+}
+
+// Random runs (`livenessNoHold`): one equivocator, H = 5, clean slots
+// (4 mod 5), replays due at every fourth position, trigger 2 at spacing 2,
+// the penalty fact block, and empty mempools wherever trigger 2 holds.
+module lifecycleT2QuietSlots {
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30).filter(q => q % 4 == 1), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = true, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+// The same, armed by a balance opener only (DEC-540's kind test as built).
+module lifecycleT2QuietSlotsKind {
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30).filter(q => q % 4 == 1), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = true, T2_FIRST = false, PENALTY = true, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+// The same with trigger 2 arming nothing (the control: stalls).
+module lifecycleT2QuietSlotsUnarmed {
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30).filter(q => q % 4 == 1), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = false, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = true, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+// The twin instances with trigger 2 and traffic everywhere (H = 5, the
+// hold-free replay setting of Story 9.2): one equivocator, replays at every
+// position but the trigger-2 gaps.
+module lifecycleT2NoHoldH5Replays {
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 5, 6, 7, 10, 11, 12, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 1, QUIET_T2 = false, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+module lifecycleT2H5L1 {
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 1, QUIET_T2 = false, T2_FIRST = false, PENALTY = true, ARM_OWED = true).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+// Story 9.4 D1 (b) (the Project Lead, 2026-12-21): trigger 2 before a due
+// fact block — the fact block waits. The random instances above with
+// `T2_FIRST`; a fact block never stands at a trigger-2 position, so the
+// balance-opener test (`ARM_OWED = false`, DEC-540 as built) is the arming.
+module lifecycleT2FirstQuietSlots {
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30).filter(q => q % 4 == 1), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = true, T2_FIRST = true, PENALTY = true, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+module lifecycleT2FirstNoHoldH5Replays {
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 5, 6, 7, 10, 11, 12, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 1, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+module lifecycleT2FirstH5L1 {
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 1, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
