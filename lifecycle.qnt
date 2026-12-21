@@ -1556,3 +1556,25 @@ module lifecycleT2H5L1 {
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
+
+// Story 9.4 D1 (b) (the Project Lead, 2026-12-21): trigger 2 before a due
+// fact block — the fact block waits. The random instances above with
+// `T2_FIRST`; a fact block never stands at a trigger-2 position, so the
+// balance-opener test (`ARM_OWED = false`, DEC-540 as built) is the arming.
+module lifecycleT2FirstQuietSlots {
+  import lifecycle(N = 6, BYZ = Set(5), H = 5, OBLIG = 1.to(30).filter(q => q % 4 == 1), SLOT = 5, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = true, T2_FIRST = true, PENALTY = true, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+module lifecycleT2FirstNoHoldH5Replays {
+  import lifecycle(N = 6, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 5, 6, 7, 10, 11, 12, 15, 16), SLOT = 0, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 1, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+module lifecycleT2FirstH5L1 {
+  import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 1, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
