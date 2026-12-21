@@ -122,8 +122,9 @@ module lifecycle {
   // trigger: the top makes the balance block at once; a lower rank once the
   // obligation arms its grace schedule, `ARM_DUE`, O-054 / DEC-535).
   const QUIET_T2: bool
-  // Story 9.4: trigger 2 before a due fact block (DEC-519's rejected
-  // alternative); `false`: the fact block goes first.
+  // Story 9.4: trigger 2 before a due fact block (the ratified order,
+  // DEC-543; DEC-519 had rejected it); `false`: the fact block goes first
+  // (DEC-519's original order, kept for the comparison instances).
   const T2_FIRST: bool
   // Story 9.4: penalty-only fact blocks without the hold (DEC-503..505): a
   // node outside a run that holds both twins of a conflict `(c, s, P)` with
@@ -365,7 +366,8 @@ module lifecycle {
     } else if (signedChild(n, h.id)) own
     else {
       val t = trigger2(blk, h)
-      // A due fact block goes first (DEC-519) unless `T2_FIRST`.
+      // A due fact block waits behind trigger 2 with `T2_FIRST` (DEC-543);
+      // without it, it goes first (DEC-519's original order).
       val ys = if ((HOLD or PENALTY) and not(t and T2_FIRST)) dueProofs(n, h) else Set()
       val rounds = if (HOLD) ys.filter(y => q <= y.seq + H - 1) else Set()
       val pens = if (HOLD) ys.filter(y => q == y.seq + H) else ys
