@@ -1839,3 +1839,59 @@ module lifecycleCarryDenseOffSlot {
       .then(createKind(4, PEN)).then(syncHonest)
       .expect(isFact(B(16)) and B(16).seq == 15)
 }
+
+// Story 9.5 review RD3 (P15): FR50 trigger 2 under UTXO saturation. Trigger 2
+// is judged only where no obligation is due (DEC-519 / DEC-544), so where a
+// carry-forward is due at every position but the slots it never holds, however
+// long the spacing grows; it fires again at the first free position once the
+// spacing is exceeded (the control). The registrations that would need it
+// cannot be made meanwhile (a carry-forward block is complex, a clean slot holds
+// none: FR6's mutual exclusion), which is outside the model's abstraction.
+module lifecycleT2Saturated {
+  import lifecycle(N = 5, BYZ = Set(), H = 5, OBLIG = 1.to(30), SLOT = 5, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false, REPLAY_FIRST = true, SLOT_PAIR = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+
+  // Positions 1..9 by their tops: every one owes a carry-forward or is a slot
+  // (4, 9); the spacing passes 2 at 3 and keeps growing, trigger 2 never holds
+  // and no balance block is made.
+  run t2StarvesUnderSaturationTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest)
+      .then(createKind(2, NORMAL)).then(syncHonest)
+      .then(createKind(3, NORMAL)).then(syncHonest)
+      .then(createKind(4, NORMAL)).then(syncHonest)
+      .then(createKind(0, NORMAL)).then(syncHonest)
+      .then(createKind(1, NORMAL)).then(syncHonest)
+      .then(createKind(2, NORMAL)).then(syncHonest)
+      .then(createKind(3, NORMAL)).then(syncHonest)
+      .expect(hd(0).seq == 8 and hd(0).seq - lastBal(blk, hd(0)) > SPACING
+        and not(trigger2(blk, hd(0)))
+        and not(blk.keys().exists(j => blk.get(j).bal)))
+      .then(createKind(4, NORMAL)).then(syncHonest)
+      .expect(hd(0).seq == 9 and not(trigger2(blk, hd(0)))
+        and not(blk.keys().exists(j => blk.get(j).bal))
+        and HONEST.forall(n => hdOf.get(n) == 9))
+}
+
+// The off-condition control: the same chain with 7 free (the density broken
+// once); the spacing is passed there, so trigger 2 holds and the top makes the
+// balance block at 7.
+module lifecycleT2SaturatedGap {
+  import lifecycle(N = 5, BYZ = Set(), H = 5, OBLIG = 1.to(30).exclude(Set(7)), SLOT = 5, LAG = 2, MAX_BLOCKS = 14, MAX_TWINS = 1, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 2, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false, REPLAY_FIRST = true, SLOT_PAIR = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+
+  run t2FiresAtTheFirstFreePositionTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest)
+      .then(createKind(2, NORMAL)).then(syncHonest)
+      .then(createKind(3, NORMAL)).then(syncHonest)
+      .then(createKind(4, NORMAL)).then(syncHonest)
+      .then(createKind(0, NORMAL)).then(syncHonest)
+      .then(createKind(1, NORMAL)).then(syncHonest)
+      .expect(hd(0).seq == 6 and trigger2(blk, hd(0)))
+      .then(createKind(2, NORMAL)).then(syncHonest)
+      .expect(B(7).bal and B(7).seq == 7 and not(trigger2(blk, hd(0)))
+        and HONEST.forall(n => hdOf.get(n) == 7))
+}
