@@ -30,7 +30,8 @@ module blocktree {
   //   blocks above it are evictable when a slot is needed (false: the whole
   //   branch is exempt).
   // `kin`: 0 any branch may be the victim; 1 not one whose eviction deletes
-  //   the arriving block's parent; 2 nor one that waits for the arriving block.
+  //   the arriving block's parent; 2 nor one that waits for the arriving block; 3 that one
+  //   gives up its tip, one block, when a slot has no other victim.
   // `compete`: a Stored arrival evicts only Stored branches.
   // `merge`: tips are counted after a reverse arrival merged (false: as built,
   //   the arriving parent takes a head entry first, D17).
@@ -38,12 +39,12 @@ module blocktree {
   //   lowest tip sequence goes; 1 the head-mark rule prunes first and the
   //   branches of the blocks marked at the marked top are never the victim; 2
   //   the same, but the one branch kept is FR2's pick.
-  // `yield`: who may take a slot when no other branch can go. 0: nobody. 1: a
-  //   block that would become the active head takes the branch that waits for
-  //   it; only an extension of the active head takes an exempt own branch, the
-  //   one that forks lowest. 2: any block that would become the active head
-  //   takes the own branch too. Not for a head entry: an extension needs none,
-  //   so the node cannot stall there.
+  // `yield`: who may take a slot when no other branch can go. 0: nobody. 1: an
+  //   extension of the active head takes an exempt own branch, the one that
+  //   forks lowest; below `kin` 3 a block that would become the active head
+  //   takes the branch that waits for it. 2: any block that would become the
+  //   active head takes the own branch too. Not for a head entry: an extension
+  //   needs none, so the node cannot stall there.
   type Rules = { victim: int, own: int, trim: bool, kin: int, compete: bool, merge: bool, rebuild: int, yield: int }
   // FR2's pick at a restart. 0: the highest tip sequence, then the lower hash
   // (before DEC-464). 1: the FR21 order over the whole tree (DEC-464 as
@@ -1054,14 +1055,14 @@ module blocktree {
 
 // FR2 before DEC-464: the model must reproduce AR-029.
 module blocktreeHighestTip {
-  import blocktree(FR2_RULE = 0, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
+  import blocktree(FR2_RULE = 0, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 5 and not(restartKeepsWeight))
 }
 
 // DEC-464 as built: the FR21 order over the whole durable tree.
 module blocktreeRanked {
-  import blocktree(FR2_RULE = 1, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
+  import blocktree(FR2_RULE = 1, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -1090,7 +1091,7 @@ module blocktreeRanked {
 
 // The head-mark rule (the Project Lead's concept, 2026-12-12).
 module blocktreeMarked {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
 
   run ar029Test = ar029Setup.then(restart).expect(activeHead.id == 2 and safety)
 
@@ -1109,13 +1110,13 @@ module blocktreeMarked {
 
 // The head-mark rule on a larger window, for the simulator.
 module blocktreeMarkedW6 {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 6, H = 3, MAX_BLOCKS = 12, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 6, H = 3, MAX_BLOCKS = 12, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
 }
 
 // The 9.7 restart cases, without twins. DEC-469 as decided: a fall-back
 // rewrites the marks slot by slot, then re-acquires by DEC-464.
 module blocktreeFallback {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 1, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 1, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = true, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
 
   // A failed switch restore on the matured chain of `shorterHeavierSetup`
   // (head #3, #0 and #1 final, the heavier but shorter #4 retained): the
@@ -1137,14 +1138,14 @@ module blocktreeFallback {
 // The alternative: a failed switch restore keeps the marks; only a failed
 // FR3 pass over the marked candidate rewrites them.
 module blocktreeFallbackKeep {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 1, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 1, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
 
   run restoreKeepTest = shorterHeavierSetup.then(restoreFail).expect(activeHead.id == 3 and safety)
 }
 
 // A lost mark: losing the head's mark lowers the marked top below S_head.
 module blocktreeDecay {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 1, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = true, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 1, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = true, DECAY = true, W = 4, H = 2, MAX_BLOCKS = 10, CAPACITY = 99, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = false, OWN = false, COLLECT = false).*
 
   // The head #3's mark is lost; the marked top is 2, not matured, so the
   // restart falls back to DEC-464, resumes on #4, and the final #1 is
@@ -1162,7 +1163,7 @@ module blocktreeDecay {
 
 // Only the block table binds.
 module evictSlots {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run extendVictimTest = extendVictimSetup.expect(activeHead.id == 8 and not(holds(6)) and noKinEvicted)
   run waitingChildTest = waitingChildSetup.expect(activeHead.id == 8 and not(holds(6)) and noKinEvicted)
@@ -1186,21 +1187,24 @@ module evictSlots {
   // An unrelated extension takes the whole fragment.
   run fragmentGoesTest =
     fragmentSetup.then(deliverId(10)).then(receiveOn(5, 0, 1, 12)).expect(activeHead.id == 11 and not(holds(9)) and not(holds(10)))
-  run splitTest = splitSetup.expect(activeHead.id == 5 and not(holds(6)))
-  run longRivalTest = longRivalSetup.expect(activeHead.id == 4 and not(holds(5)))
-}
-
-// Q7: the waiting branch gives up its tip instead of growing past the table.
-module evictTip {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
-
+  // #8 goes for #6; the two blocks that fit only equal the node's own two.
+  run splitTest = splitSetup.expect(activeHead.id == 5 and holds(6) and holds(7) and not(holds(8)))
   // #8 goes for #5, the rival connects and wins, and #8 arrives again.
   run longRivalTest = longRivalSetup.expect(activeHead.id == 7).then(mark).then(deliverId(8)).expect(activeHead.id == 8)
 }
 
+// Q7: the whole waiting branch goes, and only for a block that would become
+// the active head.
+module evictWholeChild {
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+
+  // The four blocks of the longer rival never fit: the node stays on #4.
+  run longRivalTest = longRivalSetup.expect(activeHead.id == 4 and not(holds(5)))
+}
+
 // Only `chain_heads` binds.
 module evictHeads {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   // The own #2 ranks lowest and stays; #3 goes. A second child is refused.
   run ownSiblingTest = ownSiblingSetup.expect(holds(2) and not(holds(3))).then(signOn(0, 1, 5)).fail()
@@ -1246,17 +1250,17 @@ module evictHeads {
 
 // Both bind.
 module evictBoth {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 }
 
 // Both bind, the protocol's smallest `H`.
 module evictBothH3 {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 3, MAX_BLOCKS = 16, CAPACITY = 10, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 3, MAX_BLOCKS = 16, CAPACITY = 10, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 }
 
 // Q7: one slot more than `W + 2·H`: room for a rival of `H + 1` blocks only.
 module evictRoom {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 9, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 9, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run lastBlockFitsTest = lastBlockSetup.expect(activeHead.id == 8 and noLeadRefused)
   run splitTest = splitSetup.expect(activeHead.id == 8)
@@ -1265,39 +1269,42 @@ module evictRoom {
 // Q7: `W + 3·H` slots. A rival branch forks at the `H` bound and may run to
 // `H` above the head: `2·H` blocks beside the `W + H` of the active chain.
 module evictRoom3H {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 10, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 10, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+
+  run splitTest = splitSetup.expect(activeHead.id == 8 and noLeadRefused)
+  run lastBlockTest = lastBlockSetup.expect(activeHead.id == 8 and noLeadRefused)
 }
 
 // The same with `H = 3`.
 module evictRoom3HH3 {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 3, MAX_BLOCKS = 18, CAPACITY = 13, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 3, MAX_BLOCKS = 18, CAPACITY = 13, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 }
 
-// Both bind, one slot more than `W + 2·H`.
+// Both bind, `W + 3·H` slots.
 module evictBothRoom {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 9, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 10, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 }
 
 // The block table binds, with Collecting phases.
 module evictSlotsCollect {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = true).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = true).*
 
   run collectingTest = collectingSetup.expect(activeHead.id == 3 and evictionSafety)
 }
 
 // `chain_heads` binds, with Collecting phases.
 module evictHeadsCollect {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = true).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = true).*
 }
 
 // Q1: no own-block exemption.
 module evictOwnNone {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 0, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 0, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 }
 
 // Q1: DEC-274's exemption, the block table only.
 module evictOwnSlots {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 1, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 1, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   // F3: the own #2 is evicted for a head entry; the node signs again on #0.
   run ownSiblingTwinTest =
@@ -1306,7 +1313,7 @@ module evictOwnSlots {
 
 // Q4: the whole own branch is exempt.
 module evictWholeOwn {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: false, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: false, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run extendedOwnTest = extendedOwnSetup.expect(holds(7) and not(holds(8)) and sawRefusal)
 }
@@ -1329,7 +1336,7 @@ module evictKin1 {
 
 // Q3: a Stored arrival evicts only Stored branches.
 module evictCompete {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: true, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: true, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run orphanRefusedTest = orphanSetup.expect(not(holds(5)) and holds(2) and noErosion and not(noOrphanRefused))
   // The node never learns that it misses #8.
@@ -1338,7 +1345,7 @@ module evictCompete {
 
 // The victim order of FR57 as written.
 module evictFr57 {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 0, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 0, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   // The nearer orphan goes, the far-ahead one (cheap to forge) stays.
   run farOrphanTest = farOrphanSetup.expect(not(holds(3)) and holds(5))
@@ -1354,18 +1361,17 @@ module evictMergeLate {
 
 // Q5: exempt own branches never yield.
 module evictNoYield {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 0 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 0 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   // Every later extension meets the same full table: the node stands still.
   run ownFillsTest =
     ownFillsSetup.expect(activeHead.id == 8 and not(headExtensionAdmits))
       .then(receiveOn(8, 1, 1, 10)).expect(activeHead.id == 8 and not(headExtensionAdmits))
-  run onlyChildrenTest = onlyChildrenSetup.expect(activeHead.id == 5 and not(holds(6)) and not(headExtensionAdmits))
 }
 
 // Q5: any winning block may take an own branch.
 module evictYieldAny {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 2 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 2 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   // The own #4 goes for the rival; its parent #1 is still active, and the node
   // signs on it again.
@@ -1375,14 +1381,14 @@ module evictYieldAny {
 
 // Q6: the marked top is kept, not FR2's pick.
 module evictRebuild1 {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 1, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 1, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run unmarkedHeadTest = unmarkedHeadSetup.then(restart).expect(activeHead.id == 1 and not(restartKeepsWeight))
 }
 
 // Q6: at a restart the lowest tip goes.
 module evictRebuild0 {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 0, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 99, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 0, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   // F2: the restart evicts #1..#3 for the orphans and loses the `final` #1.
   run manyTipsTest = manyTipsSetup.then(restart).expect(activeHead.id == 0 and not(localFinality))
@@ -1390,7 +1396,7 @@ module evictRebuild0 {
 
 // Q6: in Collecting the lowest tip goes.
 module evictRebuild0Collect {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 0, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = true).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 0, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = true).*
 
   // The old chain has the lowest tip: it goes, and the `final` #1 with it.
   run collectingTest = collectingSetup.expect(activeHead.id == 0 and not(localFinality))
