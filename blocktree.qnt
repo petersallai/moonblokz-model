@@ -365,6 +365,8 @@ module blocktree {
         .union(noteIf((v1.h.id >= 0 and not(v1.stored)) or (v2.h.id >= 0 and not(v2.stored)), "connectedVictim"))
         .union(noteIf(orphan and ((v1.h.id >= 0 and not(v1.stored)) or (v2.h.id >= 0 and not(v2.stored))), "eroded"))
         .union(noteIf(gone.exists(x => x.id == b.parent), "parentEvicted"))
+        .union(noteIf(RULES.kin == 3 and v1.h.id >= 0 and v1.del == Set(v1.h)
+          and branchOf(v1.h, s, hd).exists(x => x.parent == b.id), "tipTrimmed"))
         // A waiting child may go only when no unrelated branch could.
         .union(noteIf(gone.exists(x => x.parent == b.id) and heads(s).exists(h => {
           val del = evictable(h, s, hd, if (slotNeeded) SLOT else HEAD)
@@ -830,14 +832,15 @@ module blocktree {
 
   val evictionSafety: bool = safety and markedTopIsHead and singleEvictionAdmits and evictKeepsActivePath
 
-  // The rule set put forward. `noLeadRefused` also needs a slot more than
-  // `W + 2·H` (Q7) and a head table the own tips do not fill.
+  // The ratified rule set (Q1-Q7). `noLeadRefused` also needs room for the rival
+  // beside the node's own exempt branches; no table size guarantees it.
   val evictionRules: bool = evictionSafety and evictKeepsOwn and noSelfTwin and headExtensionAdmits
     and noKinEvicted and noNeedlessEviction
   val evictionRulesRoom: bool = evictionRules and noLeadRefused
 
   // Witnesses (`--witnesses`): an instance must reach the cases it is meant for.
   val sawSlotEviction: bool = seen.contains("slotEviction")
+  val sawTipTrimmed: bool = seen.contains("tipTrimmed")
   val sawHeadEviction: bool = seen.contains("headEviction")
   val sawStoredVictim: bool = seen.contains("storedVictim")
   val sawConnectedVictim: bool = seen.contains("connectedVictim")
