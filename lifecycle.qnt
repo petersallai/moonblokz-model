@@ -147,7 +147,7 @@ module lifecycle {
   // block may stand at a due position (its content abstracted; every
   // instance before Story 9.5).
   const REPLAY_FIRST: bool
-  // Story 9.5 (a candidate fix, not built): clean slots in pairs — the
+  // Story 9.5 (D6 (b), rejected for the uniform `K = ⌊H/4⌋`): clean slots in pairs — the
   // positions `q ≡ SLOT − 2` and `q ≡ SLOT − 1 (mod SLOT)` carry no
   // obligation, so after a run whose approval evidence takes the first, a
   // fact block held back by due replays still has the second. `false`: one
@@ -1751,6 +1751,60 @@ module lifecycleCarryNoHoldH5Replays {
 
 module lifecycleCarryH5L1 {
   import lifecycle(N = 5, BYZ = Set(4), H = 5, OBLIG = Set(1, 2, 5, 6, 7, 10, 11, 12, 15, 16), SLOT = 0, LAG = 1, MAX_BLOCKS = 17, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 1, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false, REPLAY_FIRST = true, SLOT_PAIR = false).*
+
+  val livenessNoHold: bool = noPermanentSplit and noFreeze
+}
+
+// D6 (a) as ratified: uniform slots at `K = ⌊H/4⌋` (here H = 8, SLOT = 2),
+// dense carry-forwards, the worst alignment (s + 1 = 11 a slot). A carrier
+// held back by `r` runs lands by `s + 1 + (r + 1)·K`: one and two runs here.
+module lifecycleCarryDenseQuarter {
+  import lifecycle(N = 6, BYZ = Set(4), H = 8, OBLIG = 1.to(30), SLOT = 2, LAG = 2, MAX_BLOCKS = 22, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false, REPLAY_FIRST = true, SLOT_PAIR = false).*
+
+  run prefix =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(5, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(0, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(4, NORMAL))
+      .then(deliver(0, 10)).then(deliver(1, 10)).then(deliver(2, 10)).then(deliver(3, 10)).then(deliver(5, 10))
+      .then(createKind(0, DEV)).then(syncHonest).then(sync(4))
+      .then(support(1, 11)).then(support(2, 11)).then(support(3, 11))
+      .then(equivocate(10)).then(syncHonest)
+      .then(createKind(0, REPLAY)).then(syncHonest)
+      .then(createKind(0, EVID)).then(syncHonest).then(sync(4))
+
+  // One run: approval evidence at the slot 13, a carry-forward at 14, the
+  // fact block at the slot 15 ≤ s + H = 18.
+  run quarterOneRunLandsTest =
+    prefix
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(3, PEN)).then(syncHonest)
+      .expect(B(14).kind == EVID and B(14).seq == 13 and isFact(B(16)) and B(16).seq == 15)
+
+  // Two runs back to back: a silent top at 14, #3's deviation carries the
+  // carry-forward and closes at the slot 15; a carry-forward at 16; the fact
+  // block at the slot 17 ≤ 18.
+  run quarterTwoRunsLandTest =
+    prefix
+      .then(createKind(3, DEV)).then(syncHonest).then(sync(4))
+      .then(support(0, 15)).then(support(1, 15)).then(support(5, 15))
+      .then(createKind(3, EVID)).then(syncHonest).then(sync(4))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(4))
+      .then(createKind(5, PEN)).then(syncHonest)
+      .expect(B(16).kind == EVID and B(16).seq == 15 and isFact(B(18)) and B(18).seq == 17)
+}
+
+// Random runs: dense carry-forwards with an empty mempool at every due
+// position, `H = 8`, uniform slots at `K = H/4`.
+module lifecycleCarryDenseQuietQuarter {
+  import lifecycle(N = 6, BYZ = Set(5), H = 8, OBLIG = 1.to(30), SLOT = 2, LAG = 2, MAX_BLOCKS = 18, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = 1.to(30).filter(q => q % 2 == 0), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false, REPLAY_FIRST = true, SLOT_PAIR = false).*
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
