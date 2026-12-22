@@ -1808,3 +1808,34 @@ module lifecycleCarryDenseQuietQuarter {
 
   val livenessNoHold: bool = noPermanentSplit and noFreeze
 }
+
+// The same dense setting with the run opened off the slots (`s + 1 = 10`):
+// the approval evidence takes the slot 11, carry-forwards 12–14, the fact
+// block lands at the slot 15 ≤ s + H = 17. The loss needs the worst alignment.
+module lifecycleCarryDenseOffSlot {
+  import lifecycle(N = 6, BYZ = Set(3), H = 8, OBLIG = 1.to(30), SLOT = 4, LAG = 2, MAX_BLOCKS = 22, MAX_TWINS = 2, DEV_FORM = true, HOLD = false, SIB_RUN = true, QUIET = Set(), ARM_DUE = true, OFF_SEED = Set(), SPACING = 0, QUIET_T2 = false, T2_FIRST = true, PENALTY = true, ARM_OWED = false, REPLAY_FIRST = true, SLOT_PAIR = false).*
+
+  run offSlotRunLandsThePenaltyTest =
+    init
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(3, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(4, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(5, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(0, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(3, NORMAL))
+      .then(deliver(0, 9)).then(deliver(1, 9)).then(deliver(2, 9)).then(deliver(4, 9)).then(deliver(5, 9))
+      .then(createKind(5, DEV)).then(syncHonest).then(sync(3))
+      .then(support(0, 10)).then(support(1, 10)).then(support(2, 10))
+      .then(equivocate(9)).then(syncHonest)
+      .then(createKind(5, EVID)).then(syncHonest).then(sync(3))
+      .then(createKind(0, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(1, NORMAL)).then(syncHonest).then(sync(3))
+      .then(createKind(2, NORMAL)).then(syncHonest).then(sync(3))
+      .expect(B(12).kind == EVID and B(12).seq == 11 and hd(4).seq == 14
+        and candidates(4).exists(b => isFact(b)))
+      .then(createKind(4, PEN)).then(syncHonest)
+      .expect(isFact(B(16)) and B(16).seq == 15)
+}
