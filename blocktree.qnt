@@ -40,7 +40,7 @@ module blocktree {
   //   the same, but the one branch kept is FR2's pick.
   // `yield`: a block that would become the active head — its extension, or one
   //   that makes its branch outrank it — and finds no other victim for
-  //   its slot takes an exempt own branch, the one that forks lowest. Not for a
+  //   its slot takes an waiting child's branch, else an exempt own one, the one that forks lowest. Not for a
   //   head entry: an extension needs none, so the node cannot stall there, and
   //   the own block given up could be signed again.
   type Rules = { victim: int, own: int, trim: bool, kin: int, compete: bool, merge: bool, rebuild: int, yield: bool }
@@ -292,6 +292,8 @@ module blocktree {
   pure def leads(b: Block, s: Set[Block], hd: Block): bool =
     b.parent == hd.id or (linked(b, s.union(Set(b)), hd) and outranks(b, hd) and admissible(b, hd))
 
+  pure def waits(c: Cand, b: Block): bool = c.del.exists(x => x.parent == b.id)
+
   // The one victim in `s` when `b` needs a slot (`SLOT`) or a head entry
   // (`HEAD`); `s` already holds `b` in the second case.
   pure def victim(s: Set[Block], hd: Block, coll: bool, m: Set[int], trigger: int, b: Block): Cand = {
@@ -313,7 +315,9 @@ module blocktree {
       .map(h => { h: h, del: branchOf(h, s, hd), stored: not(linked(h, s, hd)) })
       .filter(c => c.del != Set() and not(c.del.exists(x => x.id == b.parent)))
       .fold(NO_CAND, (v, c) =>
-        if (v.h.id < 0 or forkSeq(c.h, hd) < forkSeq(v.h, hd)
+        // A branch that waits for `b` can be asked for again: it goes first.
+        if (v.h.id >= 0 and waits(c, b) != waits(v, b)) { if (waits(c, b)) c else v }
+        else if (v.h.id < 0 or forkSeq(c.h, hd) < forkSeq(v.h, hd)
           or (forkSeq(c.h, hd) == forkSeq(v.h, hd) and lowerTip(c.h, v.h))) c else v)
   }
 
@@ -350,7 +354,11 @@ module blocktree {
         .union(noteIf((v1.h.id >= 0 and not(v1.stored)) or (v2.h.id >= 0 and not(v2.stored)), "connectedVictim"))
         .union(noteIf(orphan and ((v1.h.id >= 0 and not(v1.stored)) or (v2.h.id >= 0 and not(v2.stored))), "eroded"))
         .union(noteIf(gone.exists(x => x.id == b.parent), "parentEvicted"))
-        .union(noteIf(gone.exists(x => x.parent == b.id), "childEvicted"))
+        // A waiting child may go only when no unrelated branch could.
+        .union(noteIf(gone.exists(x => x.parent == b.id) and heads(s).exists(h => {
+          val del = evictable(h, s, hd, if (slotNeeded) SLOT else HEAD)
+          h.id != hd.id and del != Set() and not(del.exists(x => x.id == b.parent or x.parent == b.id))
+        }), "childEvicted"))
         .union(noteIf(headNeeded and not(tooMany), "needlessEviction"))
         .union(noteIf(gone.exists(x => x.creator == LOCAL and x.seq > hd.seq - W + 1),
           if (RULES.yield and not(coll) and leads(b, s, hd)) "ownYielded" else "ownEvicted"))
@@ -795,12 +803,12 @@ module blocktree {
     or created.forall(y => y.id == x.id or y.creator != LOCAL or y.parent != x.parent))
   // A block on the active head always finds a slot; else `S_head` stands
   // still, and with it the FR58 reclaim that would free one.
-  val headExtensionAdmits: bool =
+  val headExtensionAdmits: bool = not(seen.contains("extensionRefused")) and (
     collecting or clearing or store.size() < CAPACITY
       or victim(store, activeHead, false, marked, SLOT, { ...NONE, parent: activeHead.id,
-           seq: activeHead.seq + 1, path: activeHead.path.union(Set((-1, activeHead.seq + 1))) }).h.id >= 0
+           seq: activeHead.seq + 1, path: activeHead.path.union(Set((-1, activeHead.seq + 1))) }).h.id >= 0)
   // An eviction never deletes the arriving block's parent, nor the branch
-  // that waited for it, nor any branch when no tip was added.
+  // that waited for it while an unrelated one could go, nor any branch when no tip was added.
   val noKinEvicted: bool = not(seen.contains("parentEvicted")) and not(seen.contains("childEvicted"))
   val noNeedlessEviction: bool = not(seen.contains("needlessEviction"))
   // A Stored arrival takes no Connected branch.
@@ -978,6 +986,12 @@ module blocktree {
   run lastBlockSetup =
     chainOfSix.then(receiveOn(3, 1, 1, 6)).then(receiveOn(6, 0, 1, 7)).then(receiveOn(7, 3, 1, 8))
 
+  // Q5: two blocks wait for #6, which extends the full active chain; nothing
+  // else can go.
+  run onlyChildrenSetup =
+    chainOfSix.then(hideOn(5, 1, 6)).then(hideOn(6, 1, 7)).then(hideOn(6, 1, 8))
+      .then(deliverId(7)).then(deliverId(8)).expect(store.size() == 8).then(deliverId(6))
+
   // D17: #4 waits for #3; the table is full when #3 arrives.
   run reverseArrivalSetup =
     init.then(receiveOn(0, 1, 1, 1)).then(receiveOn(0, 0, 1, 2)).then(hideOn(0, 0, 3)).then(hideOn(3, 0, 4))
@@ -1120,6 +1134,8 @@ module evictSlots {
   run lastBlockRefusedTest =
     lastBlockSetup.expect(activeHead.id == 5 and not(noLeadRefused))
       .then(receiveOn(5, 0, 1, 9)).expect(activeHead.id == 9 and not(holds(6)))
+  run onlyChildrenTest =
+    onlyChildrenSetup.expect(holds(6) and activeHead.id.in(Set(7, 8)) and noKinEvicted and headExtensionAdmits)
 }
 
 // Only `chain_heads` binds.
@@ -1171,11 +1187,22 @@ module evictBothH3 {
   import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 3, MAX_BLOCKS = 16, CAPACITY = 10, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: true }, ORPHANS = true, OWN = true, COLLECT = false).*
 }
 
-// Q7: one slot more than `W + 2·H`.
+// Q7: one slot more than `W + 2·H`: room for a rival of `H + 1` blocks only.
 module evictRoom {
   import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 9, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: true }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run lastBlockFitsTest = lastBlockSetup.expect(activeHead.id == 8 and noLeadRefused)
+}
+
+// Q7: `W + 3·H` slots. A rival branch forks at the `H` bound and may run to
+// `H` above the head: `2·H` blocks beside the `W + H` of the active chain.
+module evictRoom3H {
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 10, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: true }, ORPHANS = true, OWN = true, COLLECT = false).*
+}
+
+// The same with `H = 3`.
+module evictRoom3HH3 {
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 3, MAX_BLOCKS = 18, CAPACITY = 13, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: true }, ORPHANS = true, OWN = true, COLLECT = false).*
 }
 
 // Both bind, one slot more than `W + 2·H`.
@@ -1263,6 +1290,7 @@ module evictNoYield {
   run ownFillsTest =
     ownFillsSetup.expect(activeHead.id == 8 and not(headExtensionAdmits))
       .then(receiveOn(8, 1, 1, 10)).expect(activeHead.id == 8 and not(headExtensionAdmits))
+  run onlyChildrenTest = onlyChildrenSetup.expect(activeHead.id == 5 and not(holds(6)) and not(headExtensionAdmits))
 }
 
 // Q6: the marked top is kept, not FR2's pick.
