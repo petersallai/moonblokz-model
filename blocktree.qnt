@@ -1003,6 +1003,13 @@ module blocktree {
       .expect(activeHead.id == 5 and holds(4) and store.size() == 8)
       .then(receiveBy(3, 4, 1, 5, 7))
 
+  // Q3: two connected side branches, #6 and #7, fill the table; a fragment on
+  // the missing #8 grows by one block at a time.
+  run fragmentSetup =
+    chainOfSix.then(receiveOn(4, 0, 1, 6)).then(receiveOn(3, 0, 1, 7)).then(hideOn(5, 1, 8))
+      .then(hideOn(8, 0, 9)).then(hideOn(9, 0, 10))
+      .then(deliverId(9))
+
   // D17: #4 waits for #3; the table is full when #3 arrives.
   run reverseArrivalSetup =
     init.then(receiveOn(0, 1, 1, 1)).then(receiveOn(0, 0, 1, 2)).then(hideOn(0, 0, 3)).then(hideOn(3, 0, 4))
@@ -1148,6 +1155,15 @@ module evictSlots {
   run onlyChildrenTest =
     onlyChildrenSetup.expect(holds(6) and activeHead.id.in(Set(7, 8)) and noKinEvicted and headExtensionAdmits)
   run rivalTest = rivalSetup.expect(activeHead.id == 5 and holds(4) and not(noLeadRefused) and noSelfTwin)
+  // Each block of the fragment takes a side branch; the missing #8 connects
+  // it.
+  run fragmentTest =
+    fragmentSetup.expect(holds(9) and holds(6) != holds(7))
+      .then(deliverId(10)).expect(holds(9) and holds(10) and not(holds(6)) and not(holds(7)))
+      .then(deliverId(8)).expect(holds(8) and activeHead.seq >= 6)
+  // An unrelated extension takes the whole fragment.
+  run fragmentGoesTest =
+    fragmentSetup.then(deliverId(10)).then(receiveOn(5, 0, 1, 12)).expect(activeHead.id == 11 and not(holds(9)) and not(holds(10)))
 }
 
 // Only `chain_heads` binds.
@@ -1276,6 +1292,8 @@ module evictCompete {
   import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: true, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run orphanRefusedTest = orphanSetup.expect(not(holds(5)) and holds(2) and noErosion and not(noOrphanRefused))
+  // The node never learns that it misses #8.
+  run fragmentTest = fragmentSetup.expect(not(holds(9)) and holds(6) and holds(7) and activeHead.id == 5)
 }
 
 // The victim order of FR57 as written.
