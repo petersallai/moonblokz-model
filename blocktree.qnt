@@ -1203,6 +1203,13 @@ module evictHeads {
       .then(receiveOn(1, 0, 1, 5)).then(receiveOn(5, 0, 1, 6)).expect(finals.contains(1))
       .then(restart).expect(activeHead.id == 6 and evictionSafety)
   run farOrphanTest = farOrphanSetup.expect(holds(3) and not(holds(5)))
+  // Q4: two foreign blocks on the own #2 share it, so one of them may go for a
+  // head entry; the last one stays, because its removal frees no entry.
+  run ownForkTest =
+    init.then(receiveOn(0, 1, 1, 1)).then(signOn(0, 0, 2)).then(receiveOn(2, 0, 1, 3)).then(receiveOn(2, 0, 1, 4))
+      .expect(heads(store).size() == 3)
+      .then(receiveOn(0, 1, 1, 5)).expect(holds(2) and holds(5) and store.filter(x => x.parent == 2).size() == 1)
+      .then(receiveOn(0, 1, 1, 6)).expect(holds(2) and holds(6) and not(holds(5)) and store.filter(x => x.parent == 2).size() == 1)
 }
 
 // Both bind.
