@@ -311,7 +311,14 @@ module blocktree {
         and not(RULES.compete and orphan and not(c.stored))
         and not(c.del.exists(x => x.id.in(kept))))
       .fold(NO_CAND, (v, c) => if (goesBefore(c, v, hd, coll)) c else v)
-    if (first.h.id >= 0 or RULES.yield == 0 or coll or trigger != SLOT or not(leads(b, s, hd))) first
+    // `kin` 3: the branch that waits for `b` gives up its tip, whatever `b` is.
+    val tips = if (RULES.kin < 3 or coll or trigger != SLOT) Set()
+      else heads(s).filter(h => h.id != hd.id and h.creator != LOCAL
+          and branchOf(h, s, hd).exists(x => x.parent == b.id))
+        .map(h => { h: h, del: Set(h), stored: true })
+    if (first.h.id >= 0) first
+    else if (tips != Set()) tips.fold(NO_CAND, (v, c) => if (goesBefore(c, v, hd, coll)) c else v)
+    else if (RULES.yield == 0 or coll or trigger != SLOT or not(leads(b, s, hd))) first
     else heads(s).filter(h => h.id != hd.id and h.id != b.id)
       .map(h => { h: h, del: branchOf(h, s, hd), stored: not(linked(h, s, hd)) })
       .filter(c => c.del != Set() and not(c.del.exists(x => x.id == b.parent))
@@ -1010,6 +1017,21 @@ module blocktree {
       .then(hideOn(8, 0, 9)).then(hideOn(9, 0, 10))
       .then(deliverId(9))
 
+  // Q7: after a split. The node's side made two blocks since #3, the other
+  // side three of the same value: #6, #7, #8. The node hears the tip first and
+  // asks for its ancestors one by one.
+  run splitSetup =
+    chainOfSix.then(hideOn(3, 1, 6)).then(hideOn(6, 1, 7)).then(hideOn(7, 1, 8))
+      .then(deliverId(8)).then(deliverId(7)).expect(holds(7) and holds(8)).then(deliverId(6))
+
+  // Q7: a longer rival. The node made one block since #3, the other side four:
+  // #5 to #8. The node has three spare slots.
+  run longRivalSetup =
+    init.then(receiveOn(0, 1, 1, 1)).then(receiveOn(1, 1, 1, 2)).then(receiveOn(2, 1, 1, 3)).then(receiveOn(3, 1, 1, 4))
+      .then(hideOn(3, 1, 5)).then(hideOn(5, 1, 6)).then(hideOn(6, 1, 7)).then(hideOn(7, 1, 8))
+      .then(deliverId(8)).then(deliverId(7)).then(deliverId(6)).expect(activeHead.id == 4 and store.size() == 8)
+      .then(deliverId(5))
+
   // D17: #4 waits for #3; the table is full when #3 arrives.
   run reverseArrivalSetup =
     init.then(receiveOn(0, 1, 1, 1)).then(receiveOn(0, 0, 1, 2)).then(hideOn(0, 0, 3)).then(hideOn(3, 0, 4))
@@ -1164,6 +1186,16 @@ module evictSlots {
   // An unrelated extension takes the whole fragment.
   run fragmentGoesTest =
     fragmentSetup.then(deliverId(10)).then(receiveOn(5, 0, 1, 12)).expect(activeHead.id == 11 and not(holds(9)) and not(holds(10)))
+  run splitTest = splitSetup.expect(activeHead.id == 5 and not(holds(6)))
+  run longRivalTest = longRivalSetup.expect(activeHead.id == 4 and not(holds(5)))
+}
+
+// Q7: the waiting branch gives up its tip instead of growing past the table.
+module evictTip {
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 3, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
+
+  // #8 goes for #5, the rival connects and wins, and #8 arrives again.
+  run longRivalTest = longRivalSetup.expect(activeHead.id == 7).then(mark).then(deliverId(8)).expect(activeHead.id == 8)
 }
 
 // Only `chain_heads` binds.
@@ -1227,6 +1259,7 @@ module evictRoom {
   import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = false, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 9, MAX_HEADS = 99, RULES = { victim: 1, own: 2, trim: true, kin: 2, compete: false, merge: true, rebuild: 2, yield: 1 }, ORPHANS = true, OWN = true, COLLECT = false).*
 
   run lastBlockFitsTest = lastBlockSetup.expect(activeHead.id == 8 and noLeadRefused)
+  run splitTest = splitSetup.expect(activeHead.id == 8)
 }
 
 // Q7: `W + 3·H` slots. A rival branch forks at the `H` bound and may run to
