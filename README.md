@@ -30,9 +30,12 @@ Each model is a parameterized module plus concrete instance modules, one per rul
 | Q7 | `evictWholeStored` | a Stored branch goes whole as an ordinary victim | `evictionRules` holds, but one new rival block takes the half-collected fragment (`growingRivalTest`) |
 | Q7 | `evictSlots`, `evictRoom`, `evictRoom3H`, `evictRoom3HH3` | 0, 1, `H` slots above `W + 2·H` (the last with `H = 3`) | `noLeadRefused`: violated, violated, violated at one of two seeds, holds (a block was refused in only 0.03 % of the runs) |
 | D17 | `evictMergeLate` | tips counted before a reverse arrival is merged | `noNeedlessEviction` violated |
+| DEC-566 | `evictTwice` | a victim for each table instead of one for both | `evictionRules` holds, but a second branch loses blocks (`bothFullTest`) |
 | order | `evictFr57` | FR57's order as written, without DEC-522 | `evictionSafety` holds; the far-ahead orphan stays (scenario) |
 
 `H = 2` is below the protocol's minimum of 3; the self-twin, kin, yield and lowest-tip variants (`evictOwnSlots`, `evictHeadOwn`, `evictKin0`, `evictKin1`, `evictNoYield`, `evictRebuild0`, `evictRebuild0Collect`) were re-run with `H = 3` in 3000 random runs (seed `0x9883`) and are violated there too; `evictYieldAny` held at that one seed. The loss of a `final` block with only the pick kept is shown at `H = 3` by `evictRebuild2H3`, and its absence by `evictHeadsH3`. The other variants ran with `H = 2` only.
+
+**One eviction for both tables (Story 9.6, DEC-566).** `single: true`: a block that needs a slot and a head entry takes the head table's victim alone; only without one the slot's victim, if that frees the entry too. Every instance but `evictTwice` runs it. `evictBothCollect` binds both tables with Collecting phases. The nine instances above, `evictBothCollect` and `evictTwice` hold `evictionRules` in 2 × 3000 random runs (seeds `0x9601`, `0x9602`).
 
 A random run that holds is evidence, not a proof: a rule set that held 700 runs failed at 3000, and the loss `evictRebuild2` shows was found by a directed search, never by the matrix. Rare cases are thin: with `W + 2·H` slots and `H = 2` about 2 % of the runs trim a waiting tip and 2 % let an own branch yield; with `W + 3·H` slots at most 0.23 % trim one and none yields, so there the scenarios carry the evidence (`longRivalTest`, `forkedFragmentTest`). At `H = 2` own branches cannot fill the `W + 3·H` slots (at most 3 blocks for 4 spare ones), so the yield is shown at `W + 2·H` only.
 
