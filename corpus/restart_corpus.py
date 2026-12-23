@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns random traces of `markLateW6` into the restart corpus of
+"""Turns random traces of `markLateW6` and `slotLostW6` into the restart corpus of
 `moonblokz-blockchain` (`src/api/tests/restart_corpus.txt`).
 
     for seed in 1 2 3 4 5 6 7 8 9 a b c; do
@@ -7,12 +7,18 @@
             --max-steps 44 --max-samples 300 --n-traces 300 --seed 0x99$seed \\
             --backend=rust --out-itf "DIR/$seed-{seq}.itf.json"
     done
+    for seed in 1 2 3 4; do
+        (the same with --main slotLostW6 --out-itf "DIR/lost$seed-{seq}.itf.json")
+    done
     python3 corpus/restart_corpus.py DIR > restart_corpus.txt
 
 Every state of a trace is a point at which the node can crash: `disk` and
 `marked` are what a restart finds. The expected tree and pick are not computed
 here: the model's own `restartTree` and `restartPick` are evaluated in the
-Quint REPL.
+Quint REPL; the two instances share both functions and their constants.
+
+What the cases do not have: two complete trees (the model has one block #0), and
+the value and the size of a block #1 (a configuration block in the module).
 
 One line per case: the id of the picked block (-1: none), then one field per
 block on disk, `id:parent:sequence:value:size:hash:marked:kept`.
@@ -25,7 +31,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 W, H = 6, 3
-BOUND, FREE = 60, 12  # cases the marks are likely to decide, and others
+# Cases the marks are likely to decide, others, and gaps in the marked chain
+# above the root (a released slot), where only the height binds.
+BOUND, FREE, GAPPED = 60, 12, 24
 
 
 def plain(x):
@@ -66,8 +74,12 @@ def points(directory):
 def below_the_bound(disk, marked, top):
     """Whether a block above the root visibly does not descend from it. It only
     selects the points worth an evaluation; it decides no expected value."""
-    if top < W - 1:
-        return False
+    at, roots = roots_of(disk, marked, top)
+    return top >= W - 1 and any(b["seq"] > top - H and at(b, top - H) not in roots | {None} for b in disk) \
+        and None not in roots
+
+
+def roots_of(disk, marked, top):
     by_id = {b["id"]: b for b in disk}
 
     def at(b, seq):
@@ -75,9 +87,11 @@ def below_the_bound(disk, marked, top):
             b = by_id.get(b["parent"])
         return b and b["id"]
 
-    roots = {at(b, top - H) for b in disk if b["seq"] == top and b["id"] in marked}
-    return any(b["seq"] > top - H and at(b, top - H) not in roots | {None} for b in disk) \
-        and None not in roots
+    return at, {at(b, top - H) for b in disk if b["seq"] == top and b["id"] in marked}
+
+
+def gapped(disk, marked, top):
+    return top >= W - 1 and roots_of(disk, marked, top)[1] == {None}
 
 
 def spread(points, count):
@@ -109,15 +123,16 @@ def evaluate_part(cases):
 def main():
     cases = list(points(sys.argv[1]))
     likely = [c for c in cases if below_the_bound(*c)]
-    others = [c for c in cases if not below_the_bound(*c)]
-    chosen = spread(likely, BOUND) + spread(others, FREE)
+    gaps = [c for c in cases if gapped(*c)]
+    others = [c for c in cases if not below_the_bound(*c) and not gapped(*c)]
+    chosen = spread(likely, BOUND) + spread(others, FREE) + spread(gaps, GAPPED)
     decided = 0
     for (disk, marked, _), (kept, pick, unbound) in zip(chosen, evaluate(chosen)):
         decided += len(kept) < len(disk) or pick != unbound
         print(" ".join([str(pick)] + [
             ":".join(map(str, (b["id"], b["parent"], b["seq"], b["value"], b["size"], b["hash"],
                                int(b["id"] in marked), int(b["id"] in kept)))) for b in disk]))
-    print(f"{len(cases)} points, {len(likely)} likely, {len(chosen)} written, "
+    print(f"{len(cases)} points, {len(likely)} likely, {len(gaps)} gapped, {len(chosen)} written, "
           f"{decided} decided by the marks", file=sys.stderr)
 
 
