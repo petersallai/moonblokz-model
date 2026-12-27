@@ -45,7 +45,8 @@ module blocktree {
   //   the same, but the one branch kept is FR2's pick; 3 the pick and, once
   //   matured, one branch with a block marked at the marked top (the one on
   //   the pick, else the lowest hash); 4 the same, but that one is the FR21
-  //   best of them, which is the old head.
+  //   best of them, which is the old head; 5 the same, but a branch FR2 cannot
+  //   take goes before any other (DEC-655): the old head can be unmarked.
   // `headOwn`: in Collecting an own branch goes, last of all, for a head entry
   //   too (false: only for a slot; the arriving block is refused).
   // `yield`: who may take a slot when no other branch can go. 0: nobody. 1: an
@@ -385,7 +386,7 @@ module blocktree {
       val pick = restartPick(restartTree(s, m, top), top)
       val tops = s.filter(b => b.id.in(m) and b.seq == top)
       val onPick = tops.filter(b => (b.id, b.seq).in(pick.path))
-      val one = if (RULES.rebuild == 4) fr21Best(tops)
+      val one = if (RULES.rebuild >= 4) fr21Best(tops)
         else (if (onPick != Set()) onPick else tops).fold(NONE, (r, b) => if (b.hash < r.hash) b else r)
       if (RULES.rebuild >= 3 and top + 1 >= W) Set(pick.id, one.id) else Set(pick.id)
     }
@@ -529,7 +530,10 @@ module blocktree {
         val foreign = cs.filter(c => not(c.del.exists(x => x.creator == LOCAL)))
         // Own branches go last; the bound itself is hard.
         val from = if (RULES.rebuild >= 1 and RULES.own == 2 and foreign != Set()) foreign else cs
-        acc.exclude(from.fold(NO_CAND, (w, c) => if (goesBefore(c, w, GENESIS, true)) c else w).del)
+        // A branch FR2 cannot take goes first: it cannot be the old head.
+        val open = from.filter(c => not(complete(c.h, acc)))
+        val out = if (RULES.rebuild >= 5 and open != Set()) open else from
+        acc.exclude(out.fold(NO_CAND, (w, c) => if (goesBefore(c, w, GENESIS, true)) c else w).del)
       })
   }
 
@@ -1209,6 +1213,19 @@ module blocktree {
       .then(receiveOn(4, 2, 1, 11))
       .then(receiveOn(4, 0, 1, 8))
       .expect(activeHead.id == 5 and Set(3, 5).subseteq(marked) and not(holds(6)))
+
+  // A switch to the heavier #8, and a crash before its mark. Its sibling #5
+  // is invalid and the heaviest, its bytes stay; #7 waits for the missing #6.
+  run lateMarkSetup =
+    init
+      .then(receiveOn(0, 0, 1, 9)).then(mark)
+      .then(receiveOn(1, 0, 1, 6)).then(mark)
+      .then(receiveOn(2, 0, 1, 3)).then(mark)
+      .then(receiveOn(1, 1, 1, 5))
+      .then(receiveOn(4, 2, 1, 11))
+      .then(hideOn(3, 0, 20)).then(hideOn(6, 0, 21)).then(deliverId(7))
+      .then(receiveOn(4, 1, 1, 7))
+      .expect(activeHead.id == 8 and not(8.in(marked)) and not(holds(5)))
 
   // A resurrected branch: #4 (worth 3) forks at #1 below a matured head and
   // is never adopted; the head moves on to #6, the reclaim frees #4's slot
@@ -2037,9 +2054,18 @@ module slotRepairedH3 {
 // failed restore and a failed pass. The branch kept beside FR2's pick is the
 // FR21 best of those marked at the marked top.
 module markLateEvict {
-  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, tip: true, kin: 3, compete: false, merge: true, rebuild: 4, headOwn: false, yield: 1, single: true }, ORPHANS = true, OWN = true, COLLECT = true, BAD = Set(11, 12), RETRY = 0, LATE = true, LOST = 0, WIPE_MARKED = true).*
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, tip: true, kin: 3, compete: false, merge: true, rebuild: 5, headOwn: false, yield: 1, single: true }, ORPHANS = true, OWN = true, COLLECT = true, BAD = Set(11, 12), RETRY = 0, LATE = true, LOST = 0, WIPE_MARKED = true).*
 
   run twoMarkedTopsTest = twoMarkedTopsSetup.then(restart).expect(activeHead.id == 5 and evictionSafety)
+  run lateMarkTest = lateMarkSetup.then(restart).expect(activeHead.id == 8 and evictionSafety)
+}
+
+// The same with the order before DEC-655, which does not ask whether FR2 can take
+// the branch: the new head, still unmarked, goes and the lighter #3 is back.
+module markLateEvictOrder {
+  import blocktree(FR2_RULE = 3, MAX_TWINS = 2, FALLBACKS = true, CLEAR_ON_RESTORE_FAIL = false, DECAY = false, W = 4, H = 2, MAX_BLOCKS = 14, CAPACITY = 8, MAX_HEADS = 3, RULES = { victim: 1, own: 2, trim: true, tip: true, kin: 3, compete: false, merge: true, rebuild: 4, headOwn: false, yield: 1, single: true }, ORPHANS = true, OWN = true, COLLECT = true, BAD = Set(11, 12), RETRY = 0, LATE = true, LOST = 0, WIPE_MARKED = true).*
+
+  run lateMarkTest = lateMarkSetup.then(restart).expect(activeHead.id == 3 and not(restartKeepsWeight))
 }
 
 // The same with DEC-559's choice, the lowest hash: the old head's branch goes

@@ -55,7 +55,8 @@ The model has no local read failure, the only case in which 2 and 3 differ. At a
 | Instance | Rule | Result |
 |---|---|---|
 | `markLate`, `markLateH3`, `markLateW6` | the mark at the end of the call, the rewrite only for a marked block | `markRules` holds |
-| `markLateEvict` | the same with both tables bound and Collecting phases; beside FR2's pick the FR21 best of the branches marked at the marked top is kept (`rebuild: 4`) | `evictionSafety` holds |
+| `markLateEvict` | the same with both tables bound and Collecting phases; beside FR2's pick the FR21 best of the branches marked at the marked top is kept, and a branch FR2 cannot take goes before any other (`rebuild: 5`, DEC-655) | `evictionSafety` holds |
+| `markLateEvictOrder` | the same with the order before DEC-655 (`rebuild: 4`) | `restartKeepsWeight` violated: a switch, then a crash before its mark, and the new head goes (`lateMarkTest`; also seed `0xd39ab9d77f8b9f6f`, 2000 runs of 25 steps) |
 | `markLateEvictHash` | the same with DEC-559's choice, the lowest hash | `restartKeepsWeight` violated when the pick is invalid (`twoMarkedTopsTest`) |
 | `markOwnWrite` | the mark in the extension's own write | `markedTopIsHead` violated: a block refused after its save stays marked; `refusedAfterSaveLosesFinalTest` |
 | `slotRepaired`, `slotRepairedH3` | repair in place | `markRules` holds |
