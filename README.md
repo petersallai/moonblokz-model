@@ -1,3 +1,5 @@
+> **This repository has moved.** MoonBlokz is developed in one repository now: [moonblokz/moonblokz](https://github.com/moonblokz/moonblokz). The content of this one is in [`moonblokz-model`](https://github.com/moonblokz/moonblokz/tree/main/moonblokz-model), with its history. This copy is archived and no longer changes.
+
 # moonblokz-model
 
 Formal models of the MoonBlokz consensus: abstract, executable specifications checked against the guarantees of the [blockchain security model](https://github.com/petersallai/moonblokz-info/blob/main/moonblokz-blockchain-security-model.md) (DEC-465, DEC-466). The models are derived from the [Blockchain PRD](https://github.com/petersallai/moonblokz-info/blob/main/moonblokz-blockchain-prd.md); on any divergence the PRD wins, and a divergence found here is a finding to raise, not to model around.
